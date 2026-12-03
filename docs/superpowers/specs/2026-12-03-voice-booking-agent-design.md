@@ -289,7 +289,7 @@ Regex list from kit 01 plus: worst headache, slurred speech, one-sided weakness 
 | `book()` timeout | Retry up to 3 times with the same idempotency key (`{session}:{slot_id}`); then DEFERRED |
 | `book()` -> `unknown_slot` | Internal bug: trace at error level, DEFERRED |
 | A 15th patient turn without a booking | DEFERRED (callback script) |
-| TTS error, or no audio within 3 s (voice stretch) | Send the text with `audio: null`; the page shows it. Phase is unchanged; traced as `tts_failed` |
+| TTS error, or no audio within 10 s (voice stretch) | Send the text with `audio: null`; the page shows it. Phase is unchanged; traced as `tts_failed` |
 
 ### 3.8 Voice output: TTS model (stretch)
 The TTS model only speaks the agent's replies. It does not run the conversation, book appointments, or touch a phone system or EHR. It sits behind `VoiceTools.speak(text) -> bytes`, so swapping it changes nothing else.
@@ -323,7 +323,7 @@ Rules:
 - **Fixed scripts are pre-recorded.** The greeting, the 911 line and every §3.4 script without a `{placeholder}` (the DEFERRED scripts, "didn't catch that", "This call has ended.") are rendered once with the request above and committed as `voice/scripts/*.wav`. A red-flag turn plays the committed file, so no model call follows a red flag in voice either (F8), and the 911 line plays even when OpenRouter is down. A test fails if such a script has no WAV file.
 - **Dynamic replies** (the assistant's `say`, rendered offers, the read-back, BOOKED) get one TTS call per turn.
 - **TTS never changes the phase.** The controller has already decided the turn before `speak` runs. On error or timeout the patient gets text (§3.7).
-- **Latency:** TTS target ~1 s for a one-or-two-sentence reply, measured in the first live call; it is the last step of the < 6 s voice budget.
+- **Latency:** TTS target ~1 s for a one-or-two-sentence reply, measured in the first live call; it is the last step of the < 6 s voice budget. Measured 2026-12-03 with flash-lite: 1.4 s (22 chars), 2.8 s (104 chars), 3.7 s (a 3-slot offer, 190 chars). The 3 s cut-off sent most replies as text only, so the TTS timeout is 10 s; an offer turn takes about 6 s end to end.
 - **Privacy:** the reply text, which can include the patient's name and slot, goes to Google through OpenRouter. Demo data only.
 - **STT is not chosen yet.** This section covers output only; `transcribe` stays "hosted STT".
 

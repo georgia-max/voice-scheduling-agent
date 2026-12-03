@@ -11,9 +11,12 @@ URL = "https://openrouter.ai/api/v1/audio/speech"
 DEFAULT_MODEL = "google/gemini-3.8-flash-lite-tts"
 DEFAULT_VOICE = "Kore"
 INSTRUCTIONS = "Speak clearly, calmly, and warmly. Use a natural pace."
+# Measured 2026-12-03 (flash-lite): 1.4 s for 22 chars, 2.8 s for 104, 3.7 s for a 190-char offer.
+# 3 s cut most replies to text only, so the limit is 10 s.
+DEFAULT_TIMEOUT = 10.0
 
 
-def openrouter_tts(model: str | None = None, voice: str | None = None, timeout: float = 3.0, *,
+def openrouter_tts(model: str | None = None, voice: str | None = None, timeout: float = DEFAULT_TIMEOUT, *,
                    transport: httpx.BaseTransport | None = None) -> Callable[[str], bytes]:
     """Return `speak(text) -> wav bytes` over OpenRouter (spec §3.8). Any failure raises `TTSFailed`.
 
