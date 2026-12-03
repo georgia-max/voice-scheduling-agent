@@ -264,6 +264,16 @@ class TestBookingFailures:
         assert call.tools.respond.notes[-1] == (
             f"The slot {CHEN_8_LABEL} was just taken by another caller. Apologize briefly and offer other times.")
 
+    def test_slot_taken_clears_the_current_offer(self, booking):
+        call = make_call(booking, [Offer(intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815, CHEN_TUE_830]),
+                                   PROPOSE_CHEN_8, Say(text="Sorry, that one was just taken. Let me look again.")],
+                         ["yes"])
+        call.handle("Tuesday morning")
+        call.handle("the first one")
+        booking.book(CHEN_TUE_8, "other:1", "Someone Else")   # 8:15 now overlaps the other caller's 8:00-8:30
+        call.handle("yes")
+        assert call.state.offered == []
+
     def test_timeout_after_commit_never_double_books(self, booking, booking_tools):
         fake = FakeBook(booking.book, timeouts_after_commit=2)
         call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], book=fake)

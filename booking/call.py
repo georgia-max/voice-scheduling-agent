@@ -185,6 +185,7 @@ class Call:
                                  MSG_BOOKED.format(label=slot.label(), appt_id=result.appt_id))
             if result.status == "slot_taken":
                 self._decline(slot)
+                self.state.offered = []   # its neighbours may overlap the new booking: look up again
                 self.state.note = NOTE_TAKEN.format(label=slot.label())
                 self._transition(Phase.TALKING, "slot_taken")
                 return self._talk(text)
