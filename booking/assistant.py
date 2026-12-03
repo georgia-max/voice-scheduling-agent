@@ -1,6 +1,5 @@
-"""The scheduling assistant's tools, output validator and per-call context.
-
-The Pydantic AI Agent itself is built on top of these in a later module.
+"""The scheduling assistant: its tools, output validator, per-call context, and the Pydantic AI
+Agent built on them.
 """
 from __future__ import annotations
 
@@ -9,13 +8,17 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Callable, Literal
 
+import httpx
 from pydantic import BaseModel
-from pydantic_ai import ModelRetry, RunContext
+from pydantic_ai import Agent, ModelMessage, ModelRetry, RunContext, ToolOutput, UsageLimits
+from pydantic_ai.capabilities import Caching
+from pydantic_ai.exceptions import AgentRunError
+from pydantic_ai.models import Model
 
 from booking.booking_agent import DoctorFilter, OfferedSlot, Window
 from booking.db import WEEK_START, Doctor
-from booking.outputs import (AssistantOutput, Day, Department, EndCall, FaqTopic, Offer, Part,
-                             ProposeBooking, Say)
+from booking.outputs import (AgentFailed, AssistantOutput, Day, Department, EndCall, FaqTopic, Offer,
+                             Part, ProposeBooking, Say)
 
 ADDRESS = "100 Hospital Way"
 TRADEOFF = timedelta(days=2)
@@ -249,3 +252,90 @@ def call_context(ctx: RunContext[AssistantDeps]) -> str:
     if state.note:
         lines.append(f"Note: {state.note}")
     return "\n".join(lines)
+
+
+# ============================================================== The agent
+INSTRUCTIONS = """\
+You are the scheduling line for one hospital. You book new appointments for the caller only.
+Your replies are spoken aloud: one or two short sentences, plain words, no lists or formatting.
+End every turn with exactly one output: say, offer, propose_booking or end_call.
+
+Departments and example complaints:
+- Primary Care: fever, cough or cold, general checkup, fatigue, feeling off.
+- Neurology: headaches or migraines, dizziness, tingling hands, memory problems.
+- Orthopedics: knee, back or joint pain, sprains, sports injuries.
+- ENT: ear pain, sinus problems, sore throat, hearing loss.
+- Cardiology: palpitations, high blood pressure, heart condition follow-up.
+
+Flow:
+1. Understand the complaint. Propose one department and get a yes. If the complaint is too vague to place, list the 5 departments instead.
+2. If the patient says no, list the 5 departments. List them only once per call. If it is still unclear, end_call with dept_unmatched.
+3. Ask for the patient's full name.
+4. Ask which days and times work, and any doctor preference.
+5. Call find_slots, then offer the slots it returned.
+6. When the patient picks a slot from the current offer, propose_booking with that slot id and the full name.
+Skip any step the patient has already answered.
+Do not read the slot back or ask the patient to confirm it. The system does that after propose_booking.
+
+Use end_call with the reason that fits:
+- emergency: anything that sounds like an emergency.
+- non_booking: a refill, billing, or anything else that is not a new appointment.
+- someone_else: the appointment is for someone other than the caller.
+- existing_appointment: cancelling, rescheduling or asking about an appointment they already have.
+- never_mind: the patient no longer wants to book.
+- dept_unmatched: no department fits after you listed the 5 once.
+
+Doctors:
+- Never rank or recommend doctors. To answer a question about a doctor, call list_doctors and read its facts.
+- Pass any doctor preference to find_slots and keep it for later searches. Only "whoever is soonest" drops it.
+
+Times:
+- When find_slots returns a note, say it and let the patient choose.
+- A new constraint replaces the old one: "actually Wednesday" means Wednesday only.
+- Clock times become parts of day: morning is 8 to 12, afternoon 12 to 5, evening 5 to 8. Use every part that overlaps what the patient said.
+- For "none of those" or "anything later?", call find_slots again with more=True.
+- Slots are 30 minutes.
+- The system reads the offered times after your intro, so keep the intro short and do not list times in it.
+- Never state a time or doctor that a lookup did not return.
+
+Side questions:
+- Call faq and say its text word for word, then go back to booking.
+- If the answer leads to slots, call find_slots and put the FAQ text word for word in the offer's intro.
+- If no FAQ topic fits, say you don't have that information.
+
+If the call context has a Note, act on it first.
+"""
+
+assistant = Agent(
+    name="scheduling_assistant",
+    deps_type=AssistantDeps,
+    output_type=[ToolOutput(Say, name="say"), ToolOutput(Offer, name="offer"),
+                 ToolOutput(ProposeBooking, name="propose_booking"), ToolOutput(EndCall, name="end_call")],
+    instructions=INSTRUCTIONS,
+    retries={"tools": 2, "output": 2},
+    capabilities=[Caching()],
+)
+assistant.instructions(call_context)
+assistant.tool(find_slots)
+assistant.tool(list_doctors)
+assistant.tool(faq)
+assistant.output_validator(check_output)
+
+Respond = Callable[[str, AssistantDeps, list[ModelMessage]], tuple[AssistantOutput, list[ModelMessage]]]
+
+
+def run_assistant(model: Model | str, request_limit: int = 6) -> Respond:
+    """Bind the assistant to a model. The returned function runs one patient turn."""
+
+    def respond(text: str, deps: AssistantDeps,
+                history: list[ModelMessage]) -> tuple[AssistantOutput, list[ModelMessage]]:
+        deps.state.faq_said.clear()
+        try:
+            result = assistant.run_sync(text, deps=deps, message_history=history or None, model=model,
+                                        usage_limits=UsageLimits(request_limit=request_limit))
+        except (AgentRunError, httpx.HTTPError) as e:
+            raise AgentFailed(type(e).__name__) from e
+        deps.state.note = None
+        return result.output, result.all_messages()
+
+    return respond
