@@ -1,7 +1,7 @@
 """App factories for uvicorn (M30). Run from the repo root:
 
     uvicorn --factory voice.main:create_demo_app   # echo call, no LLM: works today
-    uvicorn --factory voice.main:create_main_app   # the real booking Call: needs Task 11 (booking.wiring)
+    uvicorn --factory voice.main:create_main_app   # the real booking Call: needs OPENROUTER_API_KEY
 """
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import pydantic_ai
 from fastapi import FastAPI
 
 from booking.guard import check
+from booking.llm import model_name, require_key
 from booking.trace import jsonl_sink
+from booking.wiring import build_call
 from voice.prerecorded import MSG_CLOSED, MSG_ESCALATED, MSG_GREETING, Prerecorded
 from voice.server import create_app
 from voice.tools import VoiceTools, no_stt
@@ -32,10 +34,8 @@ def _voice_and_scripts() -> tuple[VoiceTools, Prerecorded]:
 
 
 def create_main_app() -> FastAPI:
-    """The real wiring: one `build_call(...)` per browser session."""
-    from booking.llm import model_name
-    from booking.wiring import build_call  # Task 11; move to the top once feat/pydantic-ai-agent is merged
-
+    """The real wiring: one `build_call(...)` per browser session. Refuses to start without the key."""
+    require_key()  # without it every non-red-flag turn would be a 500 (pydantic-ai UserError is not AgentFailed)
     voice, scripts = _voice_and_scripts()
     model = model_name()
     return create_app(voice, lambda session_id, trace: build_call(ROOT / "data", model, session_id, trace),
@@ -43,7 +43,7 @@ def create_main_app() -> FastAPI:
 
 
 class DemoCall:
-    """Stand-in for `booking.call.Call` until Task 11 lands: the real guard, then an echo."""
+    """A no-LLM stand-in for `booking.call.Call`, to try the page with no key: the real guard, then an echo."""
 
     def __init__(self, session_id: str, trace: Callable[[dict], None]):
         self.session_id, self.trace, self.phase = session_id, trace, "TALKING"

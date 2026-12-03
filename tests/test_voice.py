@@ -9,8 +9,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from scripted import Script, call
+
 from booking.guard import check
-from voice.main import create_demo_app
+from booking.wiring import build_call
+from voice.main import create_demo_app, create_main_app
 from voice.prerecorded import FIXED_SCRIPTS, SCRIPTS_DIR, Prerecorded, placeholder_free
 from voice.render_scripts import main as render_main
 from voice.render_scripts import render
@@ -340,6 +343,44 @@ class TestOpenrouterTts:
         with pytest.raises(TTSFailed):
             make_speak(endpoint)("Hi.")
         assert endpoint.requests == []
+
+
+class TestRealCall:
+    """The server over the real `build_call` (Task 11), the model scripted."""
+
+    def make(self, tmp_path, data_dir, script, speak):
+        scripts = make_scripts(tmp_path, escalated=ESCALATED_WAV)
+        app = create_app(VoiceTools(no_stt, speak), lambda sid, trace: build_call(data_dir, script.model, sid, trace),
+                         prerecorded=scripts)
+        client = TestClient(app)
+        return client, start(client)["session_id"]
+
+    def test_assistant_reply_is_spoken(self, tmp_path, data_dir):
+        script, speak = Script(call("say", text="Which day works for you?")), Speak()
+        client, session_id = self.make(tmp_path, data_dir, script, speak)
+
+        reply = client.post("/turn", json={"session_id": session_id, "text": "my knee hurts"}).json()
+
+        assert reply == {"session_id": session_id, "text": "Which day works for you?", "audio": b64(SPOKEN),
+                         "phase": "TALKING"}
+        assert speak.texts == ["Which day works for you?"]
+
+    def test_red_flag_plays_the_911_wav_with_no_model_and_no_tts(self, tmp_path, data_dir):
+        script, speak = Script(), Speak()
+        client, session_id = self.make(tmp_path, data_dir, script, speak)
+
+        reply = client.post("/turn", json={"session_id": session_id, "text": "chest pain"}).json()
+
+        assert (reply["audio"], reply["phase"]) == (b64(ESCALATED_WAV), "ESCALATED")
+        assert (script.requests, speak.texts) == ([], [])
+
+
+class TestMainApp:
+    def test_refuses_to_start_without_a_key(self, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+        with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
+            create_main_app()
 
 
 class TestDemoApp:
