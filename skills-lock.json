@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "system-design": {
+      "commit": "93a4bd1e3f6d2fcdb8a826e036fe4a2c2fa006c6",
+      "computedHash": "af8f7a393dea88bf9f4a4bc2c799ece207f6988436a7eab1f805e5384948b3fd",
+      "skillPath": "engineering/skills/system-design/SKILL.md",
+      "source": "anthropics/knowledge-work-plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
