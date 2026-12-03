@@ -68,6 +68,13 @@ class TestFindSlotsTool:
             "Ask which the patient prefers.")
         assert PATEL_MON_8 in ctx.deps.state.seen
 
+    def test_tradeoff_note_skips_a_declined_soonest_slot(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir, declined={PATEL_MON_8})
+        result = find_slots(ctx, "Neurology", [], DoctorArg(gender="F", language="Spanish"))
+        assert PATEL_MON_8 not in result.note
+        assert PATEL_MON_8 not in ctx.deps.state.seen
+        assert "the soonest in Neurology is Mon Dec 7, 8:15 AM with Dr. Anil Patel" in result.note
+
     def test_no_tradeoff_note_when_the_preferred_doctor_is_soonest(self, booking, data_dir):
         ctx = make_ctx(booking, data_dir)
         assert find_slots(ctx, "Neurology", [], DoctorArg(name="Patel")).note is None
@@ -155,8 +162,10 @@ class TestCheckOutput:
         faq(ctx, "cancel_policy")
         with pytest.raises(ModelRetry):
             check_output(ctx, Say(text="No fee if you cancel a day ahead."))
-        assert check_output(ctx, Say(text="No fee with 24 hours' notice. Anything else?"))
-        assert check_output(ctx, Offer(intro="No fee with 24 hours' notice. Here are times.", slot_ids=[CHEN_TUE_8]))
+        say = Say(text="No fee with 24 hours' notice. Anything else?")
+        assert check_output(ctx, say) is say
+        offer = Offer(intro="No fee with 24 hours' notice. Here are times.", slot_ids=[CHEN_TUE_8])
+        assert check_output(ctx, offer) is offer
 
     def test_end_call_always_passes(self, ctx):
         faq(ctx, "visit_length")

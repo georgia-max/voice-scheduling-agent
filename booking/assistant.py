@@ -138,7 +138,8 @@ def find_slots(ctx: RunContext[AssistantDeps], department: Department, windows: 
             else:
                 note = NOTE_NONE
         if flt and found and note is None:
-            first = tools.find_slots(department, wins, 1, None)
+            first = [s for s in tools.find_slots(department, wins, 1 + len(state.declined), None)
+                     if s.slot_id not in state.declined][:1]
             if first and first[0].doctor.doctor_id != found[0].doctor.doctor_id \
                     and found[0].start - first[0].start > TRADEOFF:
                 note = NOTE_TRADEOFF.format(preferred=found[0].label(), department=department,
