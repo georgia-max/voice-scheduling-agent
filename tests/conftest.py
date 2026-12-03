@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 sys.path.insert(0, str(ROOT))
 
+from booking.booking_agent import memory_tools  # noqa: E402
+from booking.db import read_appointments, read_doctors, read_schedule  # noqa: E402
+
 # Unit tests never reach a real model. Live checks opt back in (tests/test_live.py).
 models.ALLOW_MODEL_REQUESTS = False
 
@@ -24,6 +27,14 @@ def data_dir(tmp_path) -> Path:
     for f in DATA.iterdir():
         shutil.copy(f, tmp_path / f.name)
     return tmp_path
+
+
+@pytest.fixture
+def booking_tools():
+    """In-memory booking tools loaded from the seed CSVs. Fresh per test."""
+    return memory_tools(read_doctors(DATA / "doctors.csv"),
+                        read_schedule(DATA / "schedule.csv"),
+                        read_appointments(DATA / "appointments.csv"))
 
 
 def pytest_report_header(config):
