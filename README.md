@@ -18,6 +18,22 @@ python3 -m booking.cli     # talk to the agent in the terminal
 ./check.sh                 # offline test suite (no key needed)
 ```
 
+## Browser voice
+
+Start the server from the repo root, then open http://localhost:8000:
+
+```
+set -a; source .env; set +a      # load OPENROUTER_API_KEY from .env (or export it)
+.venv/bin/python -m uvicorn --factory voice.main:create_main_app --port 8000
+```
+
+- Restart: `pkill -f voice.main:create_main_app`, then run the start command again. Reload the page to start a new call.
+- No key? `.venv/bin/python -m uvicorn --factory voice.main:create_demo_app --port 8000` runs the page over an echo call: red-flag check only, no LLM, and only the pre-recorded lines are spoken.
+- Talk: press **Speak**, talk (pauses are fine), then **Confirm** to send or **Cancel** to drop it. Chrome or Safari; typing works everywhere.
+- Replies are spoken with OpenRouter TTS (`TTS_MODEL`, default `google/gemini-3.8-flash-lite-tts`; `TTS_VOICE`, default `Kore`). Fixed scripts (greeting, 911 line, endings, "are you still there?") play from `voice/scripts/*.wav`; re-render them with `python3 -m voice.render_scripts --force`.
+- 10 s of silence after the agent speaks: it asks once if you are still there.
+- Bookings made in the browser go to `data/appointments.csv`; reset it with `git checkout data/appointments.csv`.
+
 ## Agents and their tools
 
 | Agent | Kind | Receives | Fields | Real wiring |
@@ -26,6 +42,7 @@ python3 -m booking.cli     # talk to the agent in the terminal
 | Scheduling assistant | Pydantic AI | `AssistantDeps(tools, state, trace)` | `find_slots`, `soonest`, `list_doctors`, `faq` | `BookingAgent` methods, `FAQ.answer` |
 | Confirm agent | Pydantic AI | nothing (no tools) | output `Confirm` | model at run time |
 | Call controller `Call` | code | `CallTools` | `red_flag`, `respond`, `confirm`, `book`, `lookups` | `build_call_tools(booking, faq, model)` |
+| Voice layer | code | `VoiceTools` | `transcribe(audio)`, `speak(text)` | `no_stt` (browser recognizes speech), `openrouter_tts()` |
 | Trace | code | `trace` argument | `trace(event: dict)` | `jsonl_sink(path)` |
 
 Tools are plain callables, so any function, lambda or bound method with the right signature works in tests.
@@ -44,7 +61,7 @@ Prompt (the model is asked, a live spot check verifies): propose one department 
 
 ## Traces
 
-Each CLI session writes one JSON line per event to `traces/<session>.jsonl` under the repo root.
+Each CLI session writes one JSON line per event to `traces/<session>.jsonl` under the repo root. The browser server writes every session to `traces/voice.jsonl` (`tail -f` it to watch turns, `tts_failed` and `idle_prompt`).
 
 ## Known limitations
 
