@@ -1,7 +1,7 @@
 # Fixed FAQ answers (spec section 3.3). Templates may use {soonest}, {dept}, {address}, {np}.
 # The caller supplies the values; the demo address is "100 Hospital Way".
 
-waitlist: "I can't add you to a waitlist on this line. The soonest I have is {soonest}. Shall I book that?"
+waitlist: "I can't add you to a waitlist on this line. The soonest I have is {soonest}."
 visit_length: "Appointments are 30 minutes."
 arrival: "Please arrive 10 minutes early."
 fasting: "The doctor's office will tell you. In case you need to, here are the earliest morning slots."
