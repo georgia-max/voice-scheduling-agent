@@ -1,3 +1,6 @@
+pytest>=7
 openai>=1.0
-pyyaml
-pytest
+pyyaml>=6
+# stretch voice UI only
+fastapi>=0.110
+uvicorn>=0.29
