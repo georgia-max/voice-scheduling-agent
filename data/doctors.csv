@@ -1,0 +1,9 @@
+doctor_id,name,department,role,gender,languages,focus
+d01,Dr. Sarah Kim,Primary Care,MD,F,English;Korean,general; preventive care
+d02,Dr. James Okafor,Primary Care,NP,M,English,general; chronic conditions
+d03,Dr. Maria Lopez,Neurology,MD,F,English;Spanish,migraine; concussion
+d04,Dr. Anil Patel,Neurology,MD,M,English,epilepsy; movement disorders
+d05,Dr. Emily Chen,Orthopedics,MD,F,English;Mandarin,knee; sports injuries
+d06,Dr. David Lee,Orthopedics,MD,M,English,spine; joint replacement
+d07,Dr. Hannah Weiss,ENT,MD,F,English,sinus; hearing
+d08,Dr. Omar Haddad,Cardiology,MD,M,English;Arabic,palpitations; blood pressure

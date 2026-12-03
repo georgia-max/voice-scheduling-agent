@@ -1,0 +1,18 @@
+# Fixed FAQ answers (spec section 3.3). Templates may use {soonest}, {dept}, {address}.
+# The caller supplies the values; the demo address is "100 Hospital Way".
+
+waitlist: "I can't add you to a waitlist on this line. The soonest I have is {soonest}. Shall I book that?"
+visit_length: "Appointments are 30 minutes."
+arrival: "Please arrive 10 minutes early."
+fasting: "The doctor's office will tell you. I can book a morning slot if you'd prefer."
+cancel_policy: "No fee with 24 hours' notice."
+insurance: "Yes, every doctor here takes your plan, is taking new patients, and no referral is needed."
+new_patients: "Yes, every doctor here takes your plan, is taking new patients, and no referral is needed."
+referral: "Yes, every doctor here takes your plan, is taking new patients, and no referral is needed."
+location: "We're one location, {address}, with free parking."
+video_visit: "I can only book in-person visits on this line."
+np_pa: "The soonest I can offer in {dept} is {soonest}. Shall I book that?"
+bundle: "I can book one appointment for you on this call. Let's finish yours first."
+urgency: "If you feel this is an emergency, please call 911. I can't give medical advice. The soonest I have in {dept} is {soonest}."
+same_doctor: "I don't have your visit history on this line. If you know the doctor's name I can look for them."
+who_took_over: "I don't have your visit history on this line. If you know the doctor's name I can look for them."
