@@ -48,6 +48,26 @@ class ScriptedConfirm:
         return Confirm(answer=answer)
 
 
+class FakeBook:
+    """Wraps the real book(). Can time out AFTER committing (the nasty case)."""
+
+    def __init__(self, real, timeouts_after_commit=0, always_timeout=False):
+        self.real = real
+        self.timeouts_after_commit = timeouts_after_commit
+        self.always_timeout = always_timeout
+        self.calls = []
+
+    def __call__(self, slot_id, key, patient):
+        self.calls.append((slot_id, key, patient))
+        if self.always_timeout:
+            raise ToolTimeout()
+        result = self.real(slot_id, key, patient)
+        if self.timeouts_after_commit > 0:
+            self.timeouts_after_commit -= 1
+            raise ToolTimeout()
+        return result
+
+
 def make_call(booking, outputs=(), confirms=(), events=None, max_turns=14, **overrides):
     tools = CallTools(
         red_flag=check,
@@ -173,3 +193,129 @@ class TestTurnBudget:
         call.handle("a")
         call.handle("b")
         assert call.handle("c") == MSG_DEFER_CALLBACK
+
+
+CHEN_8_LABEL = "Tue Dec 8, 8:00 AM with Dr. Emily Chen"
+CHEN_8_KEY = f"sess1:{CHEN_TUE_8}"
+
+
+class TestConfirmAndBook:
+    def test_yes_books_and_ends_the_call(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"])
+        call.handle("the first one")
+        assert call.handle("yes") == f"You're booked: {CHEN_8_LABEL}. Your confirmation number is A0002. Goodbye."
+        assert call.phase == Phase.BOOKED and call.appt_id == "A0002"
+        appt = booking_tools.load_appointments()[-1]
+        assert (appt.doctor_id, appt.start.isoformat(), appt.patient, appt.key) == (
+            "d05", "2026-12-08T08:00:00", "Jordan Lee", CHEN_8_KEY)
+
+    def test_confirm_hears_the_code_read_back(self, booking):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"])
+        read_back = call.handle("the first one")
+        call.handle("yeah, book it")
+        assert call.tools.confirm.calls == [("yeah, book it", read_back)]
+
+    def test_unclear_never_books_and_asks_again(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["unclear"])
+        call.handle("the first one")
+        assert call.handle("hmm, is there parking?") == f"Sorry, I need a yes or a no. Shall I book {CHEN_8_LABEL}?"
+        assert call.phase == Phase.CONFIRM_SLOT
+        assert len(booking_tools.load_appointments()) == 1
+
+    def test_confirm_failure_counts_as_unclear(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], [AgentFailed("x")])
+        call.handle("the first one")
+        assert call.handle("yes") == f"Sorry, I need a yes or a no. Shall I book {CHEN_8_LABEL}?"
+        assert len(booking_tools.load_appointments()) == 1
+
+    def test_no_declines_and_hands_the_words_to_the_assistant(self, booking):
+        call = make_call(booking, [PROPOSE_CHEN_8, Offer(intro="Here are later times.", slot_ids=[CHEN_TUE_815])], ["no"])
+        call.handle("the first one")
+        reply = call.handle("no, something later")
+        assert reply == "Here are later times. 1. Tue Dec 8, 8:15 AM with Dr. Emily Chen. Which works for you?"
+        assert CHEN_TUE_8 in call.state.declined and call.phase == Phase.TALKING
+        assert call.tools.respond.calls[-1] == "no, something later"
+
+    def test_red_flag_at_read_back_skips_confirm(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"])
+        call.handle("the first one")
+        assert call.handle("wait, I have chest pain") == MSG_ESCALATED
+        assert call.tools.confirm.calls == []
+        assert len(booking_tools.load_appointments()) == 1
+
+    def test_declined_slot_leaves_the_current_offer(self, booking):
+        call = make_call(booking, [Offer(intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815]),
+                                   PROPOSE_CHEN_8, Say(text="Would 8:15 work instead?")], ["no"])
+        call.handle("Tuesday morning")
+        call.handle("the first one")
+        call.handle("no")
+        assert call.state.offered == [CHEN_TUE_815]
+
+
+class TestBookingFailures:
+    def test_slot_taken_reoffers_in_the_same_turn(self, booking):
+        call = make_call(booking, [PROPOSE_CHEN_8, Offer(intro="Sorry, that one was just taken.", slot_ids=[CHEN_TUE_830])],
+                         ["yes"])
+        call.handle("the first one")
+        booking.book(CHEN_TUE_8, "other:1", "Someone Else")   # another caller takes it during the read-back
+        assert call.handle("yes") == (
+            "Sorry, that one was just taken. 1. Tue Dec 8, 8:30 AM with Dr. Emily Chen. Which works for you?")
+        assert call.phase == Phase.TALKING and CHEN_TUE_8 in call.state.declined
+        assert call.tools.respond.notes[-1] == (
+            f"The slot {CHEN_8_LABEL} was just taken by another caller. Apologize briefly and offer other times.")
+
+    def test_timeout_after_commit_never_double_books(self, booking, booking_tools):
+        fake = FakeBook(booking.book, timeouts_after_commit=2)
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], book=fake)
+        call.handle("the first one")
+        call.handle("yes")
+        assert call.phase == Phase.BOOKED
+        assert [key for _, key, _ in fake.calls] == [CHEN_8_KEY] * 3
+        assert len(booking_tools.load_appointments()) == 2
+
+    def test_booking_that_keeps_timing_out_defers(self, booking):
+        fake = FakeBook(booking.book, always_timeout=True)
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], book=fake)
+        call.handle("the first one")
+        assert call.handle("yes") == MSG_DEFER_CALLBACK
+        assert call.phase == Phase.DEFERRED and call.end_reason == "book_failed"
+        assert len(fake.calls) == 3 and call.appt_id is None
+
+    def test_unknown_slot_defers_with_an_error_event(self, booking):
+        events = []
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], events=events,
+                         book=lambda slot_id, key, patient: BookResult("unknown_slot", None))
+        call.handle("the first one")
+        assert call.handle("yes") == MSG_DEFER_CALLBACK
+        assert call.end_reason == "unknown_slot"
+        assert any(e["event"] == "error" and e.get("status") == "unknown_slot" for e in events)
+
+
+class TestTrace:
+    def test_events_for_a_booking_with_one_timeout(self, booking):
+        events = []
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], events=events,
+                         book=FakeBook(booking.book, timeouts_after_commit=1))
+        call.handle("the first one")
+        call.handle("yes")
+        tool_calls = [(e["tool"], e["ok"]) for e in events if e["event"] == "tool_call"]
+        assert tool_calls == [("red_flag", True), ("respond", True),
+                              ("red_flag", True), ("confirm", True), ("book", False), ("book", True)]
+        assert [e["to"] for e in events if e["event"] == "transition"] == ["CONFIRM_SLOT", "BOOKED"]
+        assert all(e["session_id"] == "sess1" for e in events)
+        assert all("latency_ms" in e for e in events if e["event"] == "tool_call")
+        assert [e["event"] for e in events].count("turn") == 2
+
+    def test_turn_end_records_phases_and_output_kind(self, booking):
+        events = []
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], events=events)
+        call.handle("the first one")
+        call.handle("yes")
+        ends = [e for e in events if e["event"] == "turn_end"]
+        assert [(e["turn"], e["phase_before"], e["phase_after"], e["output_kind"]) for e in ends] == [
+            (1, "TALKING", "CONFIRM_SLOT", "propose_booking"), (2, "CONFIRM_SLOT", "BOOKED", None)]
+        assert all("latency_ms" in e for e in ends)
+
+    def test_no_trace_is_a_no_op_for_the_lookups(self, booking):
+        call = make_call(booking)
+        assert call.deps.trace({"event": "lookup"}) is None

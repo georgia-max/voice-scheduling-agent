@@ -12,14 +12,15 @@ from typing import Any, Callable
 from pydantic_ai import ModelMessage
 
 from booking.assistant import AssistantDeps, AssistantTools, CallState, Respond
-from booking.booking_agent import BookResult, OfferedSlot
+from booking.booking_agent import BookResult, OfferedSlot, ToolTimeout
 from booking.outputs import AgentFailed, Confirm, EndCall, Offer, ProposeBooking, Say
 
 MSG_GREETING = "Hi, this is the scheduling line. What can I help you with today?"
 MSG_ESCALATED = "This may be an emergency. Please hang up and call 911 now. Goodbye."
 MSG_DEFER_NON_BOOKING = ("That's handled by another team, and I can only book new appointments. "
                          "I'll pass your request along. Goodbye.")
-MSG_DEFER_CALLBACK = "I wasn't able to find a slot that works today. Our scheduling desk will call you back. Goodbye."
+MSG_DEFER_CALLBACK = ("I wasn't able to find a slot that works today. "
+                      "Our scheduling desk will call you back. Goodbye.")
 MSG_DEFER_DEPT = "I wasn't able to match you to a department today. Connecting you with a human now."
 MSG_GOODBYE = "No problem. Goodbye."
 MSG_CLOSED = "This call has ended."
@@ -114,7 +115,7 @@ class Call:
                        output_kind=self._output_kind, latency_ms=_ms(started))
 
     def _turn(self, text: str) -> str:
-        if self._call("red_flag", self.tools.red_flag, text):
+        if self._call("red_flag", self.tools.red_flag, text) is not None:
             return self._end(Phase.ESCALATED, "red_flag", MSG_ESCALATED)
         if self.turns > self.max_turns:
             return self._end(Phase.DEFERRED, "turn_budget", MSG_DEFER_CALLBACK)
@@ -153,7 +154,52 @@ class Call:
 
     # ---------------------------------------------------------- CONFIRM_SLOT
     def _confirm(self, text: str) -> str:
-        raise NotImplementedError
+        slot = self.state.pending
+        try:
+            answer = self._call("confirm", self.tools.confirm, text, read_back(self.state.patient, slot)).answer
+        except AgentFailed as exc:
+            self._emit("error", tool="confirm", error=str(exc))
+            answer = "unclear"
+        self._emit("confirm", answer=answer)
+        if answer == "yes":
+            return self._book(text)
+        if answer == "no":
+            self._decline(slot)
+            self._transition(Phase.TALKING, "declined")
+            return self._talk(text)
+        return MSG_REASK.format(label=slot.label())
+
+    def _book(self, text: str) -> str:
+        slot = self.state.pending
+        key = f"{self.session_id}:{slot.slot_id}"
+        for attempt in range(1, self.max_book_attempts + 1):
+            if attempt > 1:
+                self._emit("retry", tool="book", attempt=attempt)
+            try:
+                result = self._call("book", self.tools.book, slot.slot_id, key, self.state.patient)
+            except ToolTimeout:
+                continue
+            if result.status == "booked":
+                self.appt_id = result.appt_id
+                return self._end(Phase.BOOKED, "booked",
+                                 MSG_BOOKED.format(label=slot.label(), appt_id=result.appt_id))
+            if result.status == "slot_taken":
+                self._decline(slot)
+                self.state.note = NOTE_TAKEN.format(label=slot.label())
+                self._transition(Phase.TALKING, "slot_taken")
+                return self._talk(text)
+            # unknown_slot (or any status this controller does not know): an internal bug, never booked
+            self._emit("error", tool="book", status=result.status)
+            return self._end(Phase.DEFERRED, "unknown_slot", MSG_DEFER_CALLBACK)
+        # every attempt timed out; the key lets the desk find a booking that committed anyway
+        self._emit("error", tool="book", status="timeout", attempts=self.max_book_attempts)
+        return self._end(Phase.DEFERRED, "book_failed", MSG_DEFER_CALLBACK)
+
+    def _decline(self, slot: OfferedSlot) -> None:
+        """The slot is never offered again: declined at read-back or taken by another caller."""
+        self.state.declined.add(slot.slot_id)
+        self.state.offered = [sid for sid in self.state.offered if sid != slot.slot_id]
+        self.state.pending = None
 
     # ---------------------------------------------------------- Helpers
     def _emit(self, event: str, **fields: Any) -> None:
@@ -171,6 +217,7 @@ class Call:
         return result
 
     def _transition(self, phase: Phase, reason: str) -> None:
+        """The event's `phase` is the phase being left; `to` is the new one."""
         self._emit("transition", to=phase.value, reason=reason)
         self.phase = phase
 
