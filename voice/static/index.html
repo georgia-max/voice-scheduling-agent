@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scheduling line</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; background: #fafafa; }
+  #log { list-style: none; padding: 0; }
+  #log li { margin: .5rem 0; padding: .5rem .75rem; border-radius: .5rem; background: #fff; border: 1px solid #ddd; }
+  #log li.you { background: #e8f0fe; border-color: #c6dafc; }
+  #log li .meta { font-size: .8rem; color: #666; }
+  form { display: flex; gap: .5rem; }
+  input { flex: 1; padding: .5rem; font: inherit; }
+  button { padding: .5rem 1rem; font: inherit; }
+</style>
+</head>
+<body>
+<h1>Scheduling line</h1>
+<p id="phase">Connecting...</p>
+<ul id="log"></ul>
+<form id="turn">
+  <input id="text" autocomplete="off" placeholder="Type what you would say" disabled>
+  <button id="send" disabled>Send</button>
+</form>
+<audio id="player"></audio>
+<script>
+  // The mic button arrives with STT (spec §3.8); until then POST /turn with audio returns 501.
+  const log = document.getElementById("log"), input = document.getElementById("text"),
+        send = document.getElementById("send"), phaseEl = document.getElementById("phase"),
+        player = document.getElementById("player");
+  let sessionId = null;
+
+  function add(who, text, meta) {
+    const li = document.createElement("li");
+    li.className = who;
+    li.textContent = (who === "you" ? "You: " : "Agent: ") + text;
+    if (meta) { const m = document.createElement("div"); m.className = "meta"; m.textContent = meta; li.append(m); }
+    log.append(li);
+  }
+
+  function show(reply) {
+    add("agent", reply.text, reply.audio ? "" : "(no audio)");
+    phaseEl.textContent = "Phase: " + reply.phase;
+    if (reply.audio) { player.src = "data:audio/wav;base64," + reply.audio; player.play().catch(() => {}); }
+    const open = reply.phase === "TALKING" || reply.phase === "CONFIRM_SLOT";
+    input.disabled = send.disabled = !open;
+    if (open) input.focus();
+  }
+
+  async function post(path, body) {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify(body || {}) });
+    if (!r.ok) throw new Error(path + " -> HTTP " + r.status);
+    return r.json();
+  }
+
+  document.getElementById("turn").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = ""; input.disabled = send.disabled = true;
+    add("you", text);
+    try { show(await post("/turn", { session_id: sessionId, text })); }
+    catch (err) { add("agent", String(err)); input.disabled = send.disabled = false; }
+  });
+
+  post("/start").then((reply) => { sessionId = reply.session_id; show(reply); })
+                .catch((err) => { phaseEl.textContent = String(err); });
+</script>
+</body>
+</html>
