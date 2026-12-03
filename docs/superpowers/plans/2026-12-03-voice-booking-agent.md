@@ -2,56 +2,65 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A text (CLI) booking agent that routes a complaint to a department in one turn, negotiates a slot with the patient, and books it, with red-flag escalation and fixed deferral scripts.
+**Goal:** A text (CLI) booking agent built on Pydantic AI: an LLM scheduling assistant talks to the patient and picks read-only lookups, while code keeps the red-flag check, the explicit yes to a code-written read-back, and the booking write.
 
-**Architecture:** Each agent reaches the outside world only through its own **tools dataclass of plain callables** (the kit 01 `Tools` pattern). The conversation agent is a code-owned state machine over `ConversationTools`; the booking agent is deterministic over `BookingTools`; the extractor and phraser each take one `complete` callable. `wiring.py` is the only place real implementations are plugged in, so tests and later versions swap any single function.
+**Architecture:** Every agent reaches the outside world only through a **dataclass of plain callables** (the kit 01 `Tools` pattern). For the two Pydantic AI agents that dataclass is the agent's `deps`; each `@assistant.tool` is a thin adapter over `ctx.deps.tools`. The call controller (`call.py`) is code: it owns phases, the slot registry, offer/read-back text, confirm-then-book and retries, and reaches everything through `CallTools`. The booking agent is deterministic over `BookingTools`. `wiring.py` is the only place real implementations are plugged in.
 
-**Tech Stack:** Python 3.10+, `pytest`, `openai` SDK pointed at OpenRouter, `pyyaml`. No framework. CSV + YAML data files.
+**Tech Stack:** Python 3.11+ (local 3.12), `pydantic-ai>=2.78,<3` (OpenRouter provider), `pytest`, `pyyaml`. CSV + YAML data files. Stretch: FastAPI, httpx.
 
 **Spec:** `docs/superpowers/specs/2026-12-03-voice-booking-agent-design.md`
 **Style reference:** `/Users/georgialiu/Github/hippocratic-onsite-packet/01-booking-agent` (`solution/booking.py`, `tests/test_booking.py`).
 
 ## Global Constraints
 
-- Python 3.10+. Every module starts with `from __future__ import annotations`. Dependencies only in `requirements.txt` (no `pyproject.toml`). `./check.sh` runs the suite.
-- Tests follow the packet: grouped in `class TestXxx:` per behaviour, one behaviour per test, multi-line arrange/act/assert, `@pytest.mark.parametrize` for variants, fakes as small callable classes (`FakeBook`, like the kit's `FakeBookingService`) and builder helpers (`make_conv`, `times`, `reply`, like the kit's `make_agent`, `good_intent`) at the top of the test file.
-- An agent never constructs its own dependencies. It receives a tools dataclass (or one callable) and calls nothing else with side effects. Tool fields are positional-signature `Callable`s; any function, lambda, bound method or callable object with that signature must work.
-- The LLM never writes data and never chooses a department, slot or doctor. Code validates every LLM output against enums.
-- No booking without an explicit `yes` at `CONFIRM_SLOT`. An `unclear` reply at any yes/no step never advances state.
-- `red_flag` runs first on every turn; a match ends the call before any other tool is called.
-- Offers: at most 3 slots, ordered by `(start, doctor_id)`. 30-minute slots on a 15-minute grid.
+- Python 3.11+. Every module starts with `from __future__ import annotations`. In modules Pydantic AI introspects (`outputs.py`, `assistant.py`, `confirm.py`), import every type used in an annotation at runtime (no `TYPE_CHECKING` guards): Pydantic AI resolves string annotations. Dependencies only in `requirements.txt` (no `pyproject.toml`). `./check.sh` runs the offline suite with `.venv/bin/python` when present.
+- Tests follow the packet: grouped in `class TestXxx:` per behaviour, one behaviour per test, multi-line arrange/act/assert, `@pytest.mark.parametrize` for variants, fakes as small callable classes (`FakeBook`, `ScriptedRespond`, `ScriptedConfirm`) and builder helpers (`make_call`, `make_deps`, `make_ctx`) at the top of the test file.
+- Unit tests never reach a model: `pydantic_ai.models.ALLOW_MODEL_REQUESTS = False` in `tests/conftest.py`; models are scripted with `FunctionModel` through `tests/scripted.py` (Task 7). Live checks carry `@pytest.mark.live` and are excluded by `./check.sh`.
+- An agent never constructs its own dependencies. Code agents receive a tools dataclass; Pydantic AI agents receive tools through `deps` and their model at run time (`run_assistant(model)`, `run_confirm(model)`). Tool fields are positional-signature `Callable`s; any function, lambda, bound method or callable object with that signature must work.
+- The LLM never writes data. `book` is called only by the controller, only in phase `CONFIRM_SLOT`, only after `confirm` returns `yes`. An `unclear` reply never advances the phase.
+- `red_flag` runs first on every turn, in every phase; a match ends the call before any other tool is called.
+- Offers: 1-3 slots, ordered by `(start, doctor_id)`. 30-minute slots on a 15-minute grid. Every offered or proposed slot id must have come from a lookup in this call (`CallState.seen`) and must not be declined.
 - Parts of day: morning 08:00-12:00, afternoon 12:00-17:00, evening 17:00-20:00, any 00:00-23:59. Days `mon..sun` or `any`.
 - Departments (exact strings, this order): `Primary Care`, `Neurology`, `Orthopedics`, `ENT`, `Cardiology`.
 - Demo horizon: 2 weeks from Monday 2026-12-07. `now()` defaults to `datetime(2026, 12, 7)`.
-- Turn budget: patient turns are counted from the name turn (turn 1); turn 13 without a booking -> DEFERRED callback. Trade-off threshold: 2 days.
-- Env: `OPENROUTER_API_KEY` (never committed), `BOOKING_MODEL`. `./check.sh` must pass with neither set.
-- Fixed text (verbatim, never phrased by the LLM):
+- Turn budget: every patient message counts (read-back re-asks included); turns 1-14 are served; turn 15 without a booking -> DEFERRED (callback script). `Call(..., max_turns=14)`.
+- Trade-off: the preferred doctor's first slot starts more than `timedelta(days=2)` after the department's first slot in the same windows.
+- Pydantic AI settings: assistant `retries={"tools": 2, "output": 2}`, `UsageLimits(request_limit=6)` per assistant run, `Caching()` on both agents, outputs as named `ToolOutput`s (`say`, `offer`, `propose_booking`, `end_call`; confirm agent: `confirm`). No plain `str` in any output union.
+- Env: `OPENROUTER_API_KEY` (never committed, never printed), `BOOKING_MODEL`. `./check.sh` must pass with neither set.
+- Fixed text (verbatim, written by code, never by the LLM), in `booking/call.py`:
   - `MSG_GREETING = "Hi, this is the scheduling line. What can I help you with today?"`
   - `MSG_ESCALATED = "This may be an emergency. Please hang up and call 911 now. Goodbye."`
   - `MSG_DEFER_NON_BOOKING = "That's handled by another team, and I can only book new appointments. I'll pass your request along. Goodbye."`
   - `MSG_DEFER_CALLBACK = "I wasn't able to find a slot that works today. Our scheduling desk will call you back. Goodbye."`
+  - `MSG_DEFER_DEPT = "I wasn't able to match you to a department today. Connecting you with a human now."`
   - `MSG_GOODBYE = "No problem. Goodbye."`
   - `MSG_CLOSED = "This call has ended."`
-- Commit after every task, message ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Task 1 runs `git init`.
+  - `MSG_DIDNT_CATCH = "Sorry, I didn't catch that. Could you say it again?"`
+  - `MSG_READ_BACK = "To confirm: {patient}, {label} in {department}, 30 minutes. Shall I book it?"`
+  - `MSG_REASK = "Sorry, I need a yes or a no. Shall I book {label}?"`
+  - `MSG_BOOKED = "You're booked: {label}. Your confirmation number is {appt_id}. Goodbye."`
+  - `NOTE_TAKEN = "The slot {label} was just taken by another caller. Apologize briefly and offer other times."`
+  - Offer rendering: `render_offer(intro, slots) == f"{intro} 1. {label1}. 2. {label2}. Which works for you?"` (one numbered item per slot).
+- Commit after every task, message ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
 ## Agents and their tools (every task builds against this)
 
-| Agent | Receives | Fields (positional signatures) | Real wiring (Task 11) | Test stand-ins |
-|---|---|---|---|---|
-| Booking agent `BookingAgent` (Task 4) | `BookingTools` (Task 3) | `load_doctors() -> list[Doctor]`, `load_schedule() -> dict[str, Provider]`, `load_appointments() -> list[Appointment]`, `append_appointment(Appointment) -> None`, `now() -> datetime` | `csv_tools(data_dir)` | `memory_tools(...)`, `replace(tools, now=...)`, counting wrappers |
-| Extractor (Task 6) | `complete` | `complete(system, user, max_tokens) -> str` | `openrouter()` | `FakeLLM([...])`, a function raising `LLMError` |
-| Phraser (Task 7) | `complete` | same | `openrouter()` | `FakeLLM([...])` |
-| Conversation agent `Conversation` (Tasks 8-10) | `ConversationTools` (Task 8) | `red_flag`, `classify_department`, `extract_name`, `extract_times`, `classify_reply`, `confirm`, `find_slots`, `soonest`, `list_doctors`, `book`, `faq`, `phrase` (signatures in Task 8) | `build_tools(booking, extractor, faq, phraser)` | `ScriptedUnderstanding`, `FakeBook`, `plain_phrase`, any lambda |
-| Voice layer (Task 12, stretch) | `VoiceTools` | `transcribe(bytes) -> str`, `speak(str) -> bytes` | hosted STT/TTS | fixed strings |
-| Conversation agent's trace (covers every tool call, booking ones included) | `trace` argument | `trace(event: dict) -> None` | `jsonl_sink(path)` | `events.append` |
+| Agent | Kind | Receives | Fields (positional signatures) | Real wiring (Task 11) | Test stand-ins |
+|---|---|---|---|---|---|
+| Booking agent `BookingAgent` (Task 4) | code | `BookingTools` (Task 3) | `load_doctors() -> list[Doctor]`, `load_schedule() -> dict[str, Provider]`, `load_appointments() -> list[Appointment]`, `append_appointment(Appointment) -> None`, `now() -> datetime` | `csv_tools(data_dir)` | `memory_tools(...)`, `replace(tools, now=...)` |
+| Scheduling assistant `assistant` (Tasks 6-7) | Pydantic AI | `AssistantDeps(tools: AssistantTools, state: CallState, trace)` | `find_slots(department, windows, n, doctor_filter) -> list[OfferedSlot]`, `soonest(department, doctor_filter) -> OfferedSlot \| None`, `list_doctors(department, doctor_filter) -> list[Doctor]`, `faq(topic, values) -> str` | `BookingAgent` methods, `FAQ.answer` | `BookingAgent` over `memory_tools`; model via `Script(...).model` |
+| Confirm agent `confirm_agent` (Task 8) | Pydantic AI | nothing (no tools) | output `Confirm` | model at run time | `Script(...).model` |
+| Call controller `Call` (Tasks 9-10) | code | `CallTools` | `red_flag(text) -> str \| None`, `respond(text, deps, history) -> (AssistantOutput, history)`, `confirm(text, read_back) -> Confirm`, `book(slot_id, key, patient) -> BookResult`, `lookups: AssistantTools` | `build_call_tools(booking, faq, model)` | `ScriptedRespond`, `ScriptedConfirm`, `FakeBook`, any lambda |
+| Voice layer (Task 12, stretch) | code | `VoiceTools` | `transcribe(bytes) -> str`, `speak(str) -> bytes` | `openrouter_tts(...)` | fixed strings / bytes |
+| Trace | code | `trace` argument of `Call`; `deps.trace` for lookups | `trace(event: dict) -> None` | `jsonl_sink(path)` | `events.append` |
 
 ## Review Focus
 
-1. Two doctors share a start time and the patient asks for "more": the second doctor's slot at that time must still be offered, not skipped. (Task 9, `TestPicking::test_more_skips_nobody_at_the_same_time`)
-2. Extractor returns a department or option in different casing/whitespace: normalize, don't reject. (Task 6, `TestDepartment::test_normalizes_case_and_space`, `TestConfirm::test_option_from_allowed_list`)
-3. Index pick `0`, beyond the offered set, or a description matching 0 or 2+ slots: `reoffer`, never an exception or a wrong slot. (Task 9, `TestPicking::test_bad_pick_reoffers_same_slots`)
-4. "More" when nothing is left: `reoffer` the last set. (Task 9, `TestPicking::test_more_when_nothing_is_left_reoffers`)
-5. `book()` with a malformed, off-grid, off-hours, blocked or unknown-doctor `slot_id`: `unknown_slot`, never raises. (Task 4, `TestBook::test_unknown_slot_never_raises`)
+1. The patient says "yes" while the phase is TALKING (answering "shall I look for times?"): nothing is booked; `book` is never called outside CONFIRM_SLOT. (Task 9, `TestTalking::test_yes_while_talking_never_books`)
+2. A red flag arrives at the read-back: ESCALATED with no `confirm` and no `book` call. (Task 10, `TestConfirmAndBook::test_red_flag_at_read_back_skips_confirm`)
+3. The model offers 0 ids, the same id twice, more than 3, or an id no lookup returned: `ModelRetry`, never a broken offer. (Task 6, `TestCheckOutput::test_bad_offer_shapes_are_retried`)
+4. `more=True` after everything in the window was shown: empty slots and an honest note, no repeats and no silent widening. (Task 6, `TestFindSlotsTool::test_more_when_nothing_is_left`)
+5. Two agent failures that are not consecutive: the counter resets after a success, so the call is not deferred. (Task 9, `TestAgentFailures::test_failure_count_resets_after_success`)
 
 ---
 
@@ -66,15 +75,17 @@ booking/booking_agent.py  BookingTools, demo_now, csv_tools, memory_tools, PARTS
 booking/guard.py          RED_FLAGS, check
 booking/faq.py            FAQ_TOPICS, FAQ
 booking/trace.py          jsonl_sink
-booking/llm.py            Complete, LLMError, DEFAULT_MODEL, model_from_env, openrouter, FakeLLM
-booking/extractor.py      NON_BOOKING, OFFER_KINDS, Complaint, NameReply, TimesReply, OfferReply, Confirm, ExtractionError, Extractor
-booking/phraser.py        Phraser, plain_phrase
-booking/conversation.py   ConversationTools, State, Turn, MSG_*, QUESTIONS, Conversation
-booking/wiring.py         build_tools, build_conversation
+booking/llm.py            DEFAULT_MODEL, model_name, require_key
+booking/outputs.py        Department, Day, Part, EndReason, FaqTopic, Say, Offer, ProposeBooking, EndCall, AssistantOutput, Confirm, AgentFailed
+booking/assistant.py      AssistantTools, CallState, AssistantDeps, WindowArg, DoctorArg, SlotView, SlotSearch, DoctorFacts, NOTE_*,
+                          find_slots, list_doctors, faq, check_output, call_context, INSTRUCTIONS, assistant, Respond, run_assistant
+booking/confirm.py        CONFIRM_INSTRUCTIONS, confirm_agent, run_confirm
+booking/call.py           Phase, TERMINAL, MSG_*, NOTE_TAKEN, END_SCRIPTS, CallTools, render_offer, read_back, Call
+booking/wiring.py         build_call_tools, build_call
 booking/cli.py            interactive loop
 data/doctors.csv, data/schedule.csv, data/appointments.csv, data/faq.yaml
-tests/conftest.py, test_slots.py, test_booking_tools.py, test_booking_agent.py, test_support.py,
-      test_extractor.py, test_phraser.py, test_conversation.py, test_wiring.py
+tests/conftest.py, scripted.py, test_slots.py, test_booking_tools.py, test_booking_agent.py, test_support.py,
+      test_assistant_tools.py, test_assistant.py, test_confirm.py, test_call.py, test_wiring.py, test_live.py
 ```
 
 ---
@@ -86,14 +97,14 @@ tests/conftest.py, test_slots.py, test_booking_tools.py, test_booking_agent.py, 
 - Create: `data/doctors.csv`, `data/schedule.csv`, `data/appointments.csv`, `data/faq.yaml`
 
 **Interfaces:**
-- Produces: `tests/conftest.py` with `ROOT`, `DATA`, repo root on `sys.path` (packet style), fixture `data_dir(tmp_path) -> Path` (a writable copy of `data/`), `pytest_report_header`.
+- Produces: `.venv/` with the requirements installed; `tests/conftest.py` with `ROOT`, `DATA`, repo root on `sys.path` (packet style), `models.ALLOW_MODEL_REQUESTS = False`, the `live` marker, fixture `data_dir(tmp_path) -> Path` (a writable copy of `data/`), `pytest_report_header`.
 
-- [ ] **Step 1: `git init`; write the packet-style setup files**
+- [ ] **Step 1: Write the packet-style setup files, then create the venv** (`git init` only if the folder is not a repo yet)
 
 `requirements.txt`:
 ```
 pytest>=7
-openai>=1.0
+pydantic-ai>=2.78,<3
 pyyaml>=6
 # stretch voice UI only
 fastapi>=0.110
@@ -102,20 +113,26 @@ uvicorn>=0.29
 `check.sh` (then `chmod +x check.sh`):
 ```bash
 #!/usr/bin/env bash
-# Run the tests. Usage: ./check.sh            (all)
-#                       ./check.sh -k red_flag (one group)
+# Run the offline tests. Usage: ./check.sh              (all offline tests)
+#                               ./check.sh -k red_flag   (one group)
+#                               ./check.sh -m live       (live checks; needs OPENROUTER_API_KEY)
 cd "$(dirname "$0")"
-python3 -m pytest -q -p no:cacheprovider "$@"
+PY=python3
+[ -x .venv/bin/python ] && PY=.venv/bin/python
+"$PY" -m pytest -q -p no:cacheprovider -m "not live" "$@"
 ```
 `.vscode/settings.json`:
 ```json
 {
+    "python.defaultInterpreterPath": ".venv/bin/python",
     "python.testing.pytestArgs": ["tests"],
     "python.testing.unittestEnabled": false,
     "python.testing.pytestEnabled": true
 }
 ```
-`.gitignore`: `.venv/`, `__pycache__/`, `.env`, `traces/`.
+`.gitignore`: `.venv/`, `__pycache__/`, `.env`, `traces/`, `.superpowers/`.
+
+Then: `python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt` — Expected: installs without errors; `.venv/bin/python -c "import pydantic_ai, sys; print(sys.version_info[:2])"` prints `(3, 12)` or `(3, 11)`.
 
 - [ ] **Step 2: Write `data/doctors.csv`**
 
@@ -146,7 +163,7 @@ appt_id,doctor_id,start,end,patient,key
 A0001,d05,2026-12-08T09:00:00,2026-12-08T09:30:00,Seed Patient,seed-1
 ```
 
-- [ ] **Step 5: Write `data/faq.yaml`**: one key per topic, answer text verbatim from spec §3.3: `waitlist`, `visit_length`, `arrival`, `fasting`, `cancel_policy`, `insurance`, `new_patients`, `referral`, `location`, `video_visit`, `np_pa`, `bundle`, `urgency`, `same_doctor`, `who_took_over`, plus the internal key `np_pa_none`. Placeholders: `{soonest}`, `{dept}`, `{address}`, `{np}`. `insurance`/`new_patients`/`referral` share one text; `same_doctor`/`who_took_over` share one text. Two texts the spec leaves to data:
+- [ ] **Step 5: Write `data/faq.yaml`**: one key per topic, answer text verbatim from spec §3.3: `waitlist`, `visit_length`, `arrival`, `fasting`, `cancel_policy`, `insurance`, `new_patients`, `referral`, `location`, `video_visit`, `np_pa`, `bundle`, `urgency`, `same_doctor`, `who_took_over`, plus the internal key `np_pa_none`. Placeholders: `{soonest}`, `{dept}`, `{address}`, `{np}`. `insurance`/`new_patients`/`referral` share one text; `same_doctor`/`who_took_over` share one text. The `np_pa` pair:
   - `np_pa: "Yes, {np} is a nurse practitioner in {dept}. Their soonest opening is {soonest}."`
   - `np_pa_none: "We don't have a nurse practitioner in {dept}."`
 
@@ -159,10 +176,18 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic_ai import models
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 sys.path.insert(0, str(ROOT))
+
+# Unit tests never reach a real model. Live checks opt back in (tests/test_live.py).
+models.ALLOW_MODEL_REQUESTS = False
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "live: calls the real model through OpenRouter (needs OPENROUTER_API_KEY)")
 
 
 @pytest.fixture
@@ -511,7 +536,7 @@ class TestSwapTools:
 
 ---
 
-### Task 5: Guard, FAQ, trace sink, LLM `complete`
+### Task 5: Guard, FAQ, trace sink, model setup
 
 **Files:**
 - Create: `booking/guard.py`, `booking/faq.py`, `booking/trace.py`, `booking/llm.py`
@@ -520,9 +545,9 @@ class TestSwapTools:
 **Interfaces:**
 - Produces:
   - `guard.RED_FLAGS: list[str]`: kit 01 list (`r"chest (pain|hurts?|tight)"`, `r"can'?t breathe"`, `r"cannot breathe"`, `r"trouble breathing"`, `r"kill myself"`, `r"suicid"`, `r"overdos"`, `r"stroke"`, `r"unconscious"`, `r"severe bleeding"`) plus `r"worst headache"`, `r"slurr"`, `r"(weak|numb)\w* on (one|my left|my right|the left|the right) side"`, `r"(lost|losing|loss of) (my )?(vision|sight)"`, `r"cough\w* (up )?blood"`, `r"passed out|faint"`. `guard.check(text) -> str | None` (first matching pattern on `text.lower()`, else `None`).
-  - `faq.FAQ_TOPICS`: the 15 patient-facing topic keys from Task 1 (not `np_pa_none`). `faq.FAQ(path)` with `.topics: tuple[str, ...]` and `.answer(topic: str, values: dict) -> str` (`str.format_map`; unknown topic or missing placeholder -> `ValueError`).
+  - `faq.FAQ_TOPICS: tuple[str, ...]`: the 15 patient-facing topic keys from Task 1, in that order (not `np_pa_none`). `faq.FAQ(path)` with `.topics: tuple[str, ...]` and `.answer(topic: str, values: dict) -> str` (`str.format_map`; unknown topic or missing placeholder -> `ValueError`).
   - `trace.jsonl_sink(path) -> Callable[[dict], None]`: creates the parent folder; each call appends the event plus `"ts"` (ISO time) as one JSON line.
-  - `llm.Complete = Callable[[str, str, int], str]` (`system, user, max_tokens -> text`); `class LLMError(RuntimeError)`; `DEFAULT_MODEL: str`; `model_from_env() -> str` (`BOOKING_MODEL` or `DEFAULT_MODEL`); `openrouter(model=None, api_key=None) -> Complete` (raises `RuntimeError` naming `OPENROUTER_API_KEY` when no key; returned function has attribute `.model`; calls `OpenAI(base_url="https://openrouter.ai/api/v1", api_key=..., timeout=20).chat.completions.create(model, messages=[system, user], max_tokens, temperature=0)`; wraps `openai.OpenAIError` in `LLMError`; returns `choices[0].message.content or ""`); `FakeLLM(responses)`: callable, `.responses` (remaining), `.calls: list[tuple[str, str, int]]`, raises `AssertionError("FakeLLM exhausted")` when empty.
+  - `llm.DEFAULT_MODEL: str` (an OpenRouter slug, `anthropic/...sonnet...`); `llm.model_name() -> str` = `"openrouter:" + (os.environ.get("BOOKING_MODEL") or DEFAULT_MODEL)`; `llm.require_key() -> None` raises `RuntimeError` naming `OPENROUTER_API_KEY` when it is unset or empty.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_support.py`
 
@@ -533,7 +558,7 @@ import pytest
 
 from booking.faq import FAQ, FAQ_TOPICS
 from booking.guard import check
-from booking.llm import DEFAULT_MODEL, FakeLLM, model_from_env, openrouter
+from booking.llm import DEFAULT_MODEL, model_name, require_key
 from booking.trace import jsonl_sink
 
 
@@ -565,7 +590,8 @@ class TestFaq:
     def test_answer_fills_values(self, data_dir):
         faq = FAQ(data_dir / "faq.yaml")
         assert faq.answer("visit_length", {}) == "Appointments are 30 minutes."
-        assert "Tue Dec 8" in faq.answer("waitlist", {"soonest": "Tue Dec 8, 8:00 AM with Dr. Emily Chen"})
+        assert faq.answer("waitlist", {"soonest": "Tue Dec 8, 8:00 AM with Dr. Emily Chen"}) == (
+            "I can't add you to a waitlist on this line. The soonest I have is Tue Dec 8, 8:00 AM with Dr. Emily Chen.")
 
     @pytest.mark.parametrize("topic, values", [("location", {}), ("parking_rates", {})])
     def test_missing_value_or_unknown_topic_raises(self, data_dir, topic, values):
@@ -584,29 +610,24 @@ class TestTraceSink:
         assert all("ts" in line for line in lines)
 
 
-class TestLLM:
-    def test_fake_replays_and_records(self):
-        llm = FakeLLM(["a", "b"])
-        assert llm("sys", "u1", 10) == "a"
-        assert llm("sys", "u2", 20) == "b"
-        assert llm.calls == [("sys", "u1", 10), ("sys", "u2", 20)]
-        assert llm.responses == []
-
-    def test_fake_fails_loudly_when_exhausted(self):
-        with pytest.raises(AssertionError):
-            FakeLLM([])("s", "u", 1)
-
-    def test_openrouter_needs_a_key(self, monkeypatch):
-        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-        with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
-            openrouter()
+class TestModelSetup:
+    def test_default_is_a_sonnet_on_openrouter(self, monkeypatch):
+        monkeypatch.delenv("BOOKING_MODEL", raising=False)
+        assert model_name() == f"openrouter:{DEFAULT_MODEL}"
+        assert DEFAULT_MODEL.startswith("anthropic/") and "sonnet" in DEFAULT_MODEL
 
     def test_model_comes_from_env(self, monkeypatch):
-        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
         monkeypatch.setenv("BOOKING_MODEL", "vendor/model-x")
-        assert openrouter().model == "vendor/model-x"
-        monkeypatch.delenv("BOOKING_MODEL")
-        assert model_from_env() == DEFAULT_MODEL
+        assert model_name() == "openrouter:vendor/model-x"
+
+    def test_key_is_required(self, monkeypatch):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
+            require_key()
+
+    def test_tests_never_reach_a_model(self):
+        from pydantic_ai import models
+        assert models.ALLOW_MODEL_REQUESTS is False
 ```
 
 - [ ] **Step 2: Run `./check.sh tests/test_support.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.faq'`.
@@ -615,766 +636,752 @@ class TestLLM:
 
 - [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
 
-- [ ] **Step 5: Live smoke call** (key exported in the shell, never written to the repo): `python3 -c "from booking.llm import openrouter; print(openrouter()('Reply with the single word OK.', 'hi', 5))"` — Expected: `OK`. On 401 or 404, fix the key or the slug before going on.
+- [ ] **Step 5: Live smoke call** — only if `OPENROUTER_API_KEY` is already exported in the shell (never write, print or echo it): `.venv/bin/python -c "from pydantic_ai import Agent; from booking.llm import model_name, require_key; require_key(); print(Agent(model_name()).run_sync('Reply with the single word OK.').output)"` — Expected: `OK`. On 401 or 404, report it; do not change the key. If the key is not set, skip this step and say so in the report.
 
-- [ ] **Step 6: Commit** `feat: guard, faq, trace sink, openrouter complete`
-
----
-
-### Task 6: Extractor (`extractor.py`)
-
-**Files:**
-- Create: `booking/extractor.py`
-- Test: `tests/test_extractor.py`
-
-**Interfaces:**
-- Consumes: `Complete`, `LLMError` (Task 5), `Window`, `DoctorFilter`, `OfferedSlot.label()` (Task 4), `DEPARTMENTS`, `DAYS` (Task 3), `PARTS` (Task 4), `FAQ_TOPICS` (Task 5).
-- Produces (frozen dataclasses):
-  - `NON_BOOKING = ("refill", "cancel", "someone_else", "billing", "other")`
-  - `Complaint(department: str | None, non_booking: str | None)`
-  - `NameReply(name: str | None, for_someone_else: bool)`
-  - `TimesReply(windows: tuple[Window, ...], soonest: bool, doctor_filter: DoctorFilter | None, ask_doctors: bool, faq_topic: str | None, cancel: bool)`
-  - `OFFER_KINDS = ("pick", "reject_all", "more", "windows", "soonest", "doctor_filter", "ask_doctors", "ask_faq", "cancel", "unclear")`
-  - `OfferReply(kind: str, index: int | None, description: str | None, windows: tuple[Window, ...], doctor_filter: DoctorFilter | None, faq_topic: str | None)`
-  - `Confirm(answer: str, option: str | None)`; `answer` in `("yes", "no", "cancel", "unclear")`
-  - `class ExtractionError(Exception)`
-  - `Extractor(complete: Complete)` (keeps `self.complete`) with `classify_department(text) -> Complaint`, `extract_name(text) -> NameReply`, `extract_times(text) -> TimesReply`, `classify_reply(text, offered: list[OfferedSlot]) -> OfferReply`, `confirm(text, options: tuple[str, ...] = ()) -> Confirm`.
-- Rules: each method makes exactly one `complete(system, user, 300)` call. `system` = the JSON shape, every allowed enum value, and for departments 2-3 example complaints each (Primary Care: cough, cold, check-up, anything else; Neurology: headache, migraine, dizziness, numbness; Orthopedics: knee, back or joint pain, sprains; ENT: sinus, ear, throat; Cardiology: palpitations, blood-pressure follow-up; and "after 3pm" -> afternoon, "before 8" / "early" -> morning, "after 5" -> evening). `user` = patient text; for `classify_reply`, prefixed by the offered slots as `1. <label>` lines. Strip a code fence before `json.loads`. Missing keys default to `None` / `False` / `[]`; present keys must have the right type (`bool` is not an `int`). Department, option, gender (`F`/`M`), role (`MD`/`NP`) and topic are matched case-insensitively after `strip()` and returned in canonical form. A filter with no non-null field becomes `None`. `confirm` with empty `options` requires `option` to be null. Any `LLMError`, bad JSON, wrong type or out-of-enum value raises `ExtractionError`.
-
-- [ ] **Step 1: Write the failing tests** in `tests/test_extractor.py`
-
-```python
-import json
-
-import pytest
-
-from booking.booking_agent import DoctorFilter, Window
-from booking.db import DEPARTMENTS
-from booking.extractor import (Complaint, Confirm, ExtractionError, Extractor, NameReply,
-                               OfferReply, TimesReply)
-from booking.faq import FAQ_TOPICS
-from booking.llm import FakeLLM, LLMError
-
-
-def ex(*responses):
-    llm = FakeLLM(list(responses))
-    return Extractor(llm), llm
-
-
-def good_times(**over):
-    data = {"windows": [], "soonest": False, "doctor_filter": None, "ask_doctors": False,
-            "faq_topic": None, "cancel": False}
-    data.update(over)
-    return json.dumps(data)
-
-
-def good_reply(kind, **over):
-    data = {"kind": kind, "index": None, "description": None, "windows": [],
-            "doctor_filter": None, "faq_topic": None}
-    data.update(over)
-    return json.dumps(data)
-
-
-class TestDepartment:
-    def test_normalizes_case_and_space(self):
-        e, _ = ex('{"department": " neurology ", "non_booking": null}')
-        assert e.classify_department("my head hurts") == Complaint("Neurology", None)
-
-    def test_non_booking(self):
-        e, _ = ex('{"department": null, "non_booking": "refill"}')
-        assert e.classify_department("I need a refill") == Complaint(None, "refill")
-
-    def test_unsure_is_allowed(self):
-        e, _ = ex('{"department": null, "non_booking": null}')
-        assert e.classify_department("I feel off") == Complaint(None, None)
-
-    def test_code_fence_is_stripped(self):
-        e, _ = ex('```json\n{"department": "ENT", "non_booking": null}\n```')
-        assert e.classify_department("sinus").department == "ENT"
-
-    @pytest.mark.parametrize("raw", ["sure!", "[]", '{"department": "Dermatology"}',
-                                     '{"department": null, "non_booking": "lawsuit"}'])
-    def test_invalid(self, raw):
-        e, _ = ex(raw)
-        with pytest.raises(ExtractionError):
-            e.classify_department("x")
-
-    def test_llm_failure_becomes_extraction_error(self):
-        def down(system, user, max_tokens):
-            raise LLMError("503")
-        with pytest.raises(ExtractionError):
-            Extractor(down).classify_department("x")
-
-
-class TestName:
-    def test_name(self):
-        e, _ = ex('{"name": "Jane Doe", "for_someone_else": false}')
-        assert e.extract_name("Jane Doe") == NameReply("Jane Doe", False)
-
-    def test_someone_else(self):
-        e, _ = ex('{"name": null, "for_someone_else": true}')
-        assert e.extract_name("it's for my kid") == NameReply(None, True)
-
-    def test_bool_must_be_bool(self):
-        e, _ = ex('{"name": null, "for_someone_else": "yes"}')
-        with pytest.raises(ExtractionError):
-            e.extract_name("x")
-
-
-class TestTimes:
-    def test_windows_and_filter(self):
-        e, _ = ex(good_times(windows=[{"day": "tue", "part": "afternoon"}, {"day": "thu", "part": "afternoon"}],
-                             doctor_filter={"name": "Patel"}))
-        reply = e.extract_times("Tuesday or Thursday after 3, with Dr. Patel")
-        assert reply.windows == (Window("tue", "afternoon"), Window("thu", "afternoon"))
-        assert reply.doctor_filter == DoctorFilter(name="Patel")
-
-    def test_missing_fields_default(self):
-        e, _ = ex('{"soonest": true}')
-        assert e.extract_times("first available") == TimesReply((), True, None, False, None, False)
-
-    def test_filter_is_normalized(self):
-        e, _ = ex(good_times(doctor_filter={"gender": "f", "role": "np", "language": "Spanish"}))
-        assert e.extract_times("x").doctor_filter == DoctorFilter(gender="F", language="Spanish", role="NP")
-
-    def test_empty_filter_is_none(self):
-        e, _ = ex(good_times(doctor_filter={"name": None}))
-        assert e.extract_times("x").doctor_filter is None
-
-    @pytest.mark.parametrize("over", [
-        {"windows": [{"day": "tue", "part": "night"}]},
-        {"windows": [{"day": "tuesday", "part": "any"}]},
-        {"faq_topic": "parking_rates"},
-        {"doctor_filter": {"gender": "x"}},
-        {"soonest": "yes"},
-    ])
-    def test_invalid(self, over):
-        e, _ = ex(good_times(**over))
-        with pytest.raises(ExtractionError):
-            e.extract_times("x")
-
-
-class TestOfferReply:
-    def test_pick_and_the_prompt_numbers_the_offers(self, booking):
-        offered = booking.find_slots("Orthopedics", [Window("tue", "morning")], 2)
-        e, llm = ex(good_reply("pick", index=2))
-        assert e.classify_reply("the second one", offered) == OfferReply("pick", 2, None, (), None, None)
-        user = llm.calls[0][1]
-        assert "1. Tue Dec 8, 8:00 AM with Dr. Emily Chen" in user
-        assert "2. Tue Dec 8, 8:15 AM with Dr. Emily Chen" in user
-
-    @pytest.mark.parametrize("over", [{"kind": "book_it"}, {"index": True}, {"index": "2"}])
-    def test_invalid(self, over):
-        e, _ = ex(good_reply("pick", **over))
-        with pytest.raises(ExtractionError):
-            e.classify_reply("x", [])
-
-
-class TestConfirm:
-    def test_yes(self):
-        e, _ = ex('{"answer": "yes", "option": null}')
-        assert e.confirm("yes please") == Confirm("yes", None)
-
-    def test_option_from_allowed_list(self):
-        e, _ = ex('{"answer": "no", "option": " ent "}')
-        assert e.confirm("no, ENT please", DEPARTMENTS) == Confirm("no", "ENT")
-
-    @pytest.mark.parametrize("raw, options", [
-        ('{"answer": "no", "option": "Dermatology"}', DEPARTMENTS),
-        ('{"answer": "yes", "option": "ENT"}', ()),
-        ('{"answer": "maybe", "option": null}', ()),
-    ])
-    def test_invalid(self, raw, options):
-        e, _ = ex(raw)
-        with pytest.raises(ExtractionError):
-            e.confirm("x", options)
-
-
-class TestPrompts:
-    def test_department_prompt_lists_every_department(self):
-        e, llm = ex('{"department": "ENT", "non_booking": null}')
-        e.classify_department("sinus")
-        system, user, max_tokens = llm.calls[0]
-        assert all(d in system for d in DEPARTMENTS)
-        assert (user, max_tokens) == ("sinus", 300)
-
-    def test_times_prompt_lists_every_faq_topic(self):
-        e, llm = ex(good_times())
-        e.extract_times("x")
-        assert all(topic in llm.calls[0][0] for topic in FAQ_TOPICS)
-```
-
-- [ ] **Step 2: Run `./check.sh tests/test_extractor.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.extractor'`.
-
-- [ ] **Step 3: Implement `booking/extractor.py`** with one private `_ask(system, user) -> dict` (the single `complete` call, fence strip, `json.loads`, `LLMError` -> `ExtractionError`) and small validators (`_enum`, `_bool`, `_windows`, `_filter`) shared by the five methods.
-
-- [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
-
-- [ ] **Step 5: Commit** `feat: schema-validated extractor over one complete callable`
+- [ ] **Step 6: Commit** `feat: guard, faq, trace sink, model setup`
 
 ---
 
-### Task 7: Phraser (`phraser.py`)
+### Task 6: Shared types and the assistant's tools
 
 **Files:**
-- Create: `booking/phraser.py`
-- Test: `tests/test_phraser.py`
+- Create: `booking/outputs.py`, `booking/assistant.py` (types, adapters, validator, call context only; the `Agent` comes in Task 7)
+- Test: `tests/test_assistant_tools.py`
 
 **Interfaces:**
-- Consumes: `Complete`, `LLMError` (Task 5).
-- Produces: `plain_phrase(kind: str, data: dict) -> str` (deterministic: walk `data` values in order; `str` as is, `list` joined with `"; "`, skip `bool` and `None`, other scalars `str()`; join parts with one space). `Phraser(complete: Complete)` with `phrase(kind, data) -> str`: one `complete(SYSTEM, f"kind: {kind}\nfacts: {json.dumps(data, default=str)}", 150)` call, result `.strip()`; on `LLMError` or empty output return `plain_phrase(kind, data)`. `SYSTEM` says: you are a hospital scheduling assistant on a phone call; say these facts in one or two short sentences; end with the question if one is given; "Never add, drop or change a slot, doctor, time or fact."
-
-- [ ] **Step 1: Write the failing tests** in `tests/test_phraser.py`
-
-```python
-from booking.llm import FakeLLM, LLMError
-from booking.phraser import Phraser, plain_phrase
-
-
-class TestPhraser:
-    def test_sends_kind_and_facts_and_trims_the_reply(self):
-        llm = FakeLLM(["  I have Tuesday at 8. Does that work?  "])
-        text = Phraser(llm).phrase("offer", {"slots": ["Tue Dec 8, 8:00 AM with Dr. Emily Chen"],
-                                             "question": "Do any of those work?"})
-        system, user, max_tokens = llm.calls[0]
-        assert text == "I have Tuesday at 8. Does that work?"
-        assert "kind: offer" in user and "Dr. Emily Chen" in user and max_tokens == 150
-        assert "never add" in system.lower()
-
-    def test_llm_failure_falls_back_to_plain_text(self):
-        def down(system, user, max_tokens):
-            raise LLMError("timeout")
-        assert Phraser(down).phrase("faq", {"answer": "Appointments are 30 minutes."}) == "Appointments are 30 minutes."
-
-    def test_empty_reply_falls_back_to_plain_text(self):
-        assert Phraser(FakeLLM([""])).phrase("ask_name", {"question": "Your full name?"}) == "Your full name?"
-
-
-class TestPlainPhrase:
-    def test_joins_strings_and_lists_and_skips_flags(self):
-        assert plain_phrase("offer", {"slots": ["A", "B"], "widened": False, "question": "Any?"}) == "A; B Any?"
-```
-
-- [ ] **Step 2: Run `./check.sh tests/test_phraser.py`** — Expected: FAIL, module not found.
-- [ ] **Step 3: Implement `booking/phraser.py`.**
-- [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
-- [ ] **Step 5: Commit** `feat: phraser with plain-text fallback`
-
----
-
-### Task 8: Conversation agent, part 1: `ConversationTools`, intake, safety
-
-**Files:**
-- Create: `booking/conversation.py`
-- Test: `tests/test_conversation.py`
-
-**Interfaces:**
-- Consumes (types and exceptions only, never constructors): `Complaint`, `NameReply`, `TimesReply`, `OfferReply`, `Confirm`, `ExtractionError` (Task 6); `Window`, `DoctorFilter`, `OfferedSlot`, `BookResult`, `ToolTimeout` (Task 4); `Doctor`, `DEPARTMENTS` (Task 3).
-- Produces:
+- Consumes: `BookingAgent`, `Window`, `DoctorFilter`, `OfferedSlot` (Task 4); `Doctor` (Task 3); `FAQ`, `FAQ_TOPICS` (Task 5); `db.WEEK_START`.
+- Produces in `booking/outputs.py` (Pydantic `BaseModel`s; each output class has a one-line docstring written for the model, because it becomes the output tool's description):
+  - `Department = Literal["Primary Care", "Neurology", "Orthopedics", "ENT", "Cardiology"]`; `Day = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun", "any"]`; `Part = Literal["morning", "afternoon", "evening", "any"]`; `EndReason = Literal["emergency", "non_booking", "someone_else", "existing_appointment", "never_mind", "dept_unmatched"]`; `FaqTopic = Literal[<the 15 FAQ_TOPICS, same order, written out>]`
+  - `Say(text: str)`, `Offer(intro: str, slot_ids: list[str])`, `ProposeBooking(slot_id: str, patient_name: str)`, `EndCall(reason: EndReason)`; `AssistantOutput = Say | Offer | ProposeBooking | EndCall`
+  - `Confirm(answer: Literal["yes", "no", "unclear"])`
+  - `class AgentFailed(Exception)`: an agent run failed (retries used up, usage limit, model or network error).
+- Produces in `booking/assistant.py`:
 
 ```python
+ADDRESS = "100 Hospital Way"
+TRADEOFF = timedelta(days=2)
+NOTE_WIDENED = "Nothing is open in that window. These are the nearest openings."
+NOTE_NO_MORE = "No more openings in that window."
+NOTE_NO_DOCTOR = "No doctor in {department} matches that preference."
+NOTE_NONE = "Nothing is open in the next two weeks."
+NOTE_TRADEOFF = ("The first opening with that preference is {preferred}; the soonest in {department} "
+                 "is {soonest} [{soonest_id}]. Ask which the patient prefers.")
+
 @dataclass
-class ConversationTools:
-    """Everything the conversation agent can do to the outside world. Swap any field for any
-    callable with the same positional signature: a bound method, a lambda, a fake."""
-    # safety: no LLM, first on every turn
-    red_flag: Callable[[str], str | None]
-    # understand: patient text -> validated reply; may raise ExtractionError
-    classify_department: Callable[[str], Complaint]
-    extract_name: Callable[[str], NameReply]
-    extract_times: Callable[[str], TimesReply]
-    classify_reply: Callable[[str, list[OfferedSlot]], OfferReply]
-    confirm: Callable[[str, tuple[str, ...]], Confirm]
-    # schedule: the booking agent, deterministic
+class AssistantTools:
+    """Everything the scheduling assistant can look up. All read-only."""
     find_slots: Callable[[str, list[Window], int, DoctorFilter | None], list[OfferedSlot]]
     soonest: Callable[[str, DoctorFilter | None], OfferedSlot | None]
     list_doctors: Callable[[str | None, DoctorFilter | None], list[Doctor]]
-    book: Callable[[str, str, str], BookResult]       # (slot_id, idempotency_key, patient); may raise ToolTimeout
-    # respond
-    faq: Callable[[str, dict], str]                    # (topic, values) -> fixed answer
-    phrase: Callable[[str, dict], str]                 # (kind, data) -> spoken text
-```
-  - `State(str, Enum)`: `TRIAGE, CONFIRM_DEPT, COLLECT_NAME, COLLECT_TIMES, OFFER, CONFIRM_SLOT, BOOKED, DEFERRED, ESCALATED`
-  - `MSG_GREETING`, `MSG_ESCALATED`, `MSG_DEFER_NON_BOOKING`, `MSG_DEFER_CALLBACK`, `MSG_GOODBYE`, `MSG_CLOSED` (verbatim, Global Constraints)
-  - `QUESTIONS = {TRIAGE: "What can I help you with today?", CONFIRM_DEPT: "Shall I book you in {department}?", COLLECT_NAME: "Who am I booking for? Your full name, please.", COLLECT_TIMES: "What days and times work for you? Any doctor preference?", OFFER: "Do any of those work?", CONFIRM_SLOT: "Shall I book it?"}`
-  - `Turn(state: State, kind: str, data: dict, text: str)` frozen
-  - `Conversation(tools: ConversationTools, session_id: str, trace: Callable[[dict], None] | None = None, *, max_turns=12, tradeoff_days=2, offer_n=3)` with `greeting() -> Turn`, `handle(text) -> Turn`, and attributes `state`, `department`, `patient`, `windows: list[Window]`, `doctor_filter`, `offered: list[OfferedSlot]`, `chosen: OfferedSlot | None`, `rejected: set[str]`, `booking_id`.
-  - Kit helpers: `_emit(event, **fields)` sends `{"session_id", "state", "event", **fields}` to `trace`; `_call(name, fn, *args)` calls one tool and emits `tool_call` with `tool`, `ok`, `latency_ms` (and `error` = exception class name on failure), re-raising. **Every tool call goes through `_call`.** Each `handle` emits `turn` with `state_before`, `state_after`, `kind`.
-  - Kinds in this task: `ask_complaint` (greeting), `confirm_dept` (`department`, `question`), `list_departments` (`departments`, `question`), `ask_name`, `ask_times`, `reask` (all `question`), `escalated`, `deferred` (`reason` in `non_booking | callback | cancel`), `closed`. Fixed-text kinds (`ask_complaint`, `escalated`, `deferred`, `closed`) never call `phrase`; every other kind's text is `phrase(kind, data)`.
-- Rules (spec §3.2): terminal state -> `closed`. Then `red_flag`; match -> ESCALATED. `TRIAGE`: department -> CONFIRM_DEPT; non_booking -> DEFERRED `non_booking`; neither -> `list_departments` and count it as the first "no". `CONFIRM_DEPT` calls `confirm(text, DEPARTMENTS)`: an `option` wins (department = option -> COLLECT_NAME); `yes` -> COLLECT_NAME; `no` -> list once, second -> DEFERRED `callback`; `unclear` -> `reask`, second -> DEFERRED `callback`; `cancel` -> DEFERRED `cancel` (`MSG_GOODBYE`). `COLLECT_NAME`: name -> COLLECT_TIMES (`ask_times`); for_someone_else -> DEFERRED `non_booking`; neither -> `reask`, second -> DEFERRED `callback`. `ExtractionError` from any understand tool: first consecutive -> `reask` (state unchanged), second -> DEFERRED `callback`; reset on success. Leave COLLECT_TIMES, OFFER, CONFIRM_SLOT raising `NotImplementedError`.
+    faq: Callable[[str, dict], str]
 
-- [ ] **Step 1: Write the failing tests.** Top of `tests/test_conversation.py`, then the test classes.
+@dataclass
+class CallState:
+    session_id: str
+    seen: dict[str, OfferedSlot] = field(default_factory=dict)   # every slot a lookup returned this call
+    offered: list[str] = field(default_factory=list)              # the current offer's ids
+    shown: set[str] = field(default_factory=set)                  # every id offered so far
+    declined: set[str] = field(default_factory=set)               # ids refused at read-back or taken
+    faq_said: list[str] = field(default_factory=list)             # FAQ texts fetched in the current run
+    note: str | None = None                                       # one line from the controller for the next run
+    patient: str | None = None
+    pending: OfferedSlot | None = None                            # the slot being read back
+
+@dataclass
+class AssistantDeps:
+    tools: AssistantTools
+    state: CallState
+    trace: Callable[[dict], None] = lambda event: None
+```
+  - `WindowArg(day: Day = "any", part: Part = "any")` with `.to_window() -> Window`; `DoctorArg(name: str | None = None, gender: Literal["F", "M"] | None = None, language: str | None = None, role: Literal["MD", "NP"] | None = None)` with `.to_filter() -> DoctorFilter`; `SlotView(slot_id: str, label: str)`; `SlotSearch(slots: list[SlotView], note: str | None = None)`; `DoctorFacts(name, department, role, gender, languages: list[str], focus: list[str])`. All `BaseModel`.
+  - Tool adapters (plain functions; Task 7 registers them; they use only `ctx.deps`, so tests pass `SimpleNamespace(deps=...)`; each emits one trace event `{"event": "lookup", "session_id", "tool", "latency_ms"}` through `ctx.deps.trace`; each has a docstring written for the model):
+    - `find_slots(ctx, department: Department, windows: list[WindowArg], doctor: DoctorArg | None = None, more: bool = False) -> SlotSearch`
+    - `list_doctors(ctx, department: Department | None = None, doctor: DoctorArg | None = None) -> list[DoctorFacts]`
+    - `faq(ctx, topic: FaqTopic, department: Department | None = None) -> str`
+  - `check_output(ctx, output: AssistantOutput) -> AssistantOutput` (raises `ModelRetry`)
+  - `call_context(ctx) -> str`
+- Rules for `find_slots` (in order):
+  1. `skip = state.declined | (state.shown if more else set())`; `flt = doctor.to_filter() if doctor else None`; `wins = [w.to_window() for w in windows]`.
+  2. `found` = the first 3 of `tools.find_slots(department, wins, 3 + len(skip), flt)` whose `slot_id` is not in `skip`.
+  3. Nothing found, `wins` non-empty and not `more`: same query with `wins = []`; if that finds slots, `note = NOTE_WIDENED`.
+  4. Still nothing: `note = NOTE_NO_MORE` if `more`; else `NOTE_NO_DOCTOR` if `flt` and `tools.list_doctors(department, flt)` is empty; else `NOTE_NONE`.
+  5. Trade-off, only when `flt`, `found` and no note yet: `first = tools.find_slots(department, wins, 1, None)`; when `first` exists, belongs to another doctor, and `found[0].start - first[0].start > TRADEOFF`: `note = NOTE_TRADEOFF.format(preferred=found[0].label(), department=department, soonest=first[0].label(), soonest_id=first[0].slot_id)` and `first[0]` is added to `seen`.
+  6. Every slot in `found` is added to `state.seen`. Return `SlotSearch(slots=[SlotView(slot_id=s.slot_id, label=s.label()) for s in found], note=note)`.
+- Rules for `faq`: values always carry `address=ADDRESS`, `dept=department or ""`, `soonest=""`, `np=""`. Topics `waitlist`, `urgency`, `np_pa` with no department -> `ModelRetry("faq(<topic>) needs the department.")`. `waitlist`/`urgency`: `soonest = tools.soonest(department, None).label()` (or `"after the next two weeks"` when `None`). `np_pa`: the first doctor in `tools.list_doctors(department, DoctorFilter(role="NP"))`; found -> `np` = their name, `soonest` = `tools.soonest(department, DoctorFilter(name=<their name>)).label()`; none -> topic becomes `np_pa_none`. The returned text is appended to `state.faq_said`.
+- Rules for `check_output` (first failure wins; messages verbatim):
+  - `Offer`: not 1-3 ids -> `"Offer 1 to 3 slots."`; a repeated id -> `"Offer each slot once."`; an id not in `seen` -> `f"Unknown slot id {sid}. Offer only slot ids that find_slots returned in this call."`; a declined id -> `f"The patient declined {label}. Do not offer it again."`
+  - `ProposeBooking`: unknown or declined id -> the same two messages; blank `patient_name` -> `"Ask for the patient's full name before proposing a booking."`
+  - `Say` / `Offer`: each text in `state.faq_said` must appear in `say.text` / `offer.intro`, else `f"Say the FAQ answer word for word: {text}"`.
+  - `EndCall`: always passes.
+- `call_context` lines, joined with `"\n"`; optional lines only when set: `Today is Monday, December 7, 2026.` (from `WEEK_START`); `Current offer: 1. {label} [{id}]; 2. ...` or `Current offer: none.`; `Declined at read-back (never offer again): {label} [{id}]; ...`; `Patient name: {patient}`; `Note: {note}`. Labels come from `state.seen`.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_assistant_tools.py`
+
+```python
+from types import SimpleNamespace
+
+import pytest
+from pydantic_ai import ModelRetry
+
+from booking.assistant import (AssistantDeps, AssistantTools, CallState, DoctorArg, WindowArg,
+                               call_context, check_output, faq, find_slots, list_doctors)
+from booking.faq import FAQ
+from booking.outputs import EndCall, Offer, ProposeBooking, Say
+
+CHEN_TUE_8 = "d05:2026-12-08T08:00:00"
+CHEN_TUE_815 = "d05:2026-12-08T08:15:00"
+CHEN_TUE_830 = "d05:2026-12-08T08:30:00"
+PATEL_MON_8 = "d04:2026-12-07T08:00:00"
+LOPEZ_FRI_9 = "d03:2026-12-11T09:00:00"
+TUE_MORNING = [WindowArg(day="tue", part="morning")]
+
+
+def make_ctx(booking, data_dir, events=None, **state):
+    tools = AssistantTools(booking.find_slots, booking.soonest, booking.list_doctors,
+                           FAQ(data_dir / "faq.yaml").answer)
+    trace = events.append if events is not None else (lambda e: None)
+    return SimpleNamespace(deps=AssistantDeps(tools, CallState("sess1", **state), trace))
+
+
+def ids(search):
+    return [s.slot_id for s in search.slots]
+
+
+class TestFindSlotsTool:
+    def test_returns_three_and_records_them(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        result = find_slots(ctx, "Orthopedics", TUE_MORNING)
+        assert ids(result) == [CHEN_TUE_8, CHEN_TUE_815, CHEN_TUE_830]
+        assert result.slots[0].label == "Tue Dec 8, 8:00 AM with Dr. Emily Chen"
+        assert result.note is None
+        assert set(ctx.deps.state.seen) == {CHEN_TUE_8, CHEN_TUE_815, CHEN_TUE_830}
+
+    def test_never_returns_a_declined_slot(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir, declined={CHEN_TUE_8})
+        assert ids(find_slots(ctx, "Orthopedics", TUE_MORNING)) == [
+            CHEN_TUE_815, CHEN_TUE_830, "d05:2026-12-08T09:30:00"]   # 9:00 is the seed booking
+
+    def test_more_skips_slots_already_shown(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir, shown={CHEN_TUE_8, CHEN_TUE_815, CHEN_TUE_830})
+        assert ids(find_slots(ctx, "Orthopedics", TUE_MORNING, more=True)) == [
+            "d05:2026-12-08T09:30:00", "d05:2026-12-08T09:45:00", "d05:2026-12-08T10:00:00"]
+
+    def test_more_when_nothing_is_left(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        result = find_slots(ctx, "Neurology", [WindowArg(day="fri", part="evening")], more=True)
+        assert result.slots == []
+        assert result.note == "No more openings in that window."
+
+    def test_empty_window_widens_with_a_note(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        result = find_slots(ctx, "Orthopedics", [WindowArg(day="sat")])
+        assert result.note == "Nothing is open in that window. These are the nearest openings."
+        assert ids(result) == ["d05:2026-12-07T08:00:00", "d05:2026-12-07T08:15:00", "d05:2026-12-07T08:30:00"]
+
+    def test_tradeoff_note_when_the_preferred_doctor_is_later(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        result = find_slots(ctx, "Neurology", [], DoctorArg(gender="F", language="Spanish"))
+        assert ids(result)[0] == LOPEZ_FRI_9
+        assert result.note == (
+            "The first opening with that preference is Fri Dec 11, 9:00 AM with Dr. Maria Lopez; "
+            f"the soonest in Neurology is Mon Dec 7, 8:00 AM with Dr. Anil Patel [{PATEL_MON_8}]. "
+            "Ask which the patient prefers.")
+        assert PATEL_MON_8 in ctx.deps.state.seen
+
+    def test_no_tradeoff_note_when_the_preferred_doctor_is_soonest(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        assert find_slots(ctx, "Neurology", [], DoctorArg(name="Patel")).note is None
+
+    def test_nobody_matches_the_preference(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        result = find_slots(ctx, "Neurology", [], DoctorArg(language="French"))
+        assert result.slots == []
+        assert result.note == "No doctor in Neurology matches that preference."
+
+    def test_each_lookup_is_traced(self, booking, data_dir):
+        events = []
+        find_slots(make_ctx(booking, data_dir, events), "Orthopedics", TUE_MORNING)
+        assert [(e["event"], e["tool"]) for e in events] == [("lookup", "find_slots")]
+        assert events[0]["session_id"] == "sess1" and "latency_ms" in events[0]
+
+
+class TestOtherTools:
+    def test_list_doctors_reads_facts(self, booking, data_dir):
+        doctors = list_doctors(make_ctx(booking, data_dir), "Neurology")
+        assert [d.name for d in doctors] == ["Dr. Maria Lopez", "Dr. Anil Patel"]
+        lopez = doctors[0]
+        assert (lopez.department, lopez.role, lopez.gender) == ("Neurology", "MD", "F")
+        assert lopez.languages == ["English", "Spanish"] and lopez.focus == ["migraine", "concussion"]
+
+    def test_faq_text_is_recorded(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        assert faq(ctx, "visit_length") == "Appointments are 30 minutes."
+        assert ctx.deps.state.faq_said == ["Appointments are 30 minutes."]
+
+    def test_faq_fills_the_department_soonest(self, booking, data_dir):
+        assert faq(make_ctx(booking, data_dir), "urgency", "Orthopedics") == (
+            "If you feel this is an emergency, please call 911. I can't give medical advice. "
+            "The soonest I have in Orthopedics is Mon Dec 7, 8:00 AM with Dr. Emily Chen.")
+
+    def test_faq_nurse_practitioner(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        assert faq(ctx, "np_pa", "Primary Care") == (
+            "Yes, James Okafor is a nurse practitioner in Primary Care. "
+            "Their soonest opening is Mon Dec 7, 8:00 AM with James Okafor.")
+        assert faq(ctx, "np_pa", "ENT") == "We don't have a nurse practitioner in ENT."
+
+    def test_faq_that_needs_a_department_asks_for_it(self, booking, data_dir):
+        with pytest.raises(ModelRetry):
+            faq(make_ctx(booking, data_dir), "waitlist")
+
+
+class TestCheckOutput:
+    @pytest.fixture
+    def ctx(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        find_slots(ctx, "Orthopedics", TUE_MORNING)
+        return ctx
+
+    def test_valid_offer_passes(self, ctx):
+        offer = Offer(intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815])
+        assert check_output(ctx, offer) is offer
+
+    @pytest.mark.parametrize("slot_ids", [
+        [],
+        [CHEN_TUE_8, CHEN_TUE_8],
+        ["d99:2026-12-08T08:00:00"],
+        [CHEN_TUE_8, CHEN_TUE_815, CHEN_TUE_830, PATEL_MON_8],
+    ])
+    def test_bad_offer_shapes_are_retried(self, ctx, slot_ids):
+        with pytest.raises(ModelRetry):
+            check_output(ctx, Offer(intro="Here.", slot_ids=slot_ids))
+
+    def test_declined_slot_is_rejected(self, ctx):
+        ctx.deps.state.declined.add(CHEN_TUE_8)
+        with pytest.raises(ModelRetry):
+            check_output(ctx, Offer(intro="Here.", slot_ids=[CHEN_TUE_8]))
+        with pytest.raises(ModelRetry):
+            check_output(ctx, ProposeBooking(slot_id=CHEN_TUE_8, patient_name="Jordan Lee"))
+
+    def test_proposal_needs_a_seen_slot_and_a_name(self, ctx):
+        with pytest.raises(ModelRetry):
+            check_output(ctx, ProposeBooking(slot_id="d99:2026-12-08T08:00:00", patient_name="Jordan Lee"))
+        with pytest.raises(ModelRetry):
+            check_output(ctx, ProposeBooking(slot_id=CHEN_TUE_8, patient_name="  "))
+        ok = ProposeBooking(slot_id=CHEN_TUE_8, patient_name="Jordan Lee")
+        assert check_output(ctx, ok) is ok
+
+    def test_faq_text_must_be_said_word_for_word(self, ctx):
+        faq(ctx, "cancel_policy")
+        with pytest.raises(ModelRetry):
+            check_output(ctx, Say(text="No fee if you cancel a day ahead."))
+        assert check_output(ctx, Say(text="No fee with 24 hours' notice. Anything else?"))
+        assert check_output(ctx, Offer(intro="No fee with 24 hours' notice. Here are times.", slot_ids=[CHEN_TUE_8]))
+
+    def test_end_call_always_passes(self, ctx):
+        faq(ctx, "visit_length")
+        end = EndCall(reason="emergency")
+        assert check_output(ctx, end) is end
+
+
+class TestCallContext:
+    def test_empty_call(self, booking, data_dir):
+        assert call_context(make_ctx(booking, data_dir)) == (
+            "Today is Monday, December 7, 2026.\nCurrent offer: none.")
+
+    def test_lists_offer_declined_name_and_note(self, booking, data_dir):
+        ctx = make_ctx(booking, data_dir)
+        find_slots(ctx, "Orthopedics", TUE_MORNING)
+        state = ctx.deps.state
+        state.offered, state.declined = [CHEN_TUE_8], {CHEN_TUE_815}
+        state.patient, state.note = "Jordan Lee", "Slot taken."
+        assert call_context(ctx).splitlines() == [
+            "Today is Monday, December 7, 2026.",
+            f"Current offer: 1. Tue Dec 8, 8:00 AM with Dr. Emily Chen [{CHEN_TUE_8}]",
+            f"Declined at read-back (never offer again): Tue Dec 8, 8:15 AM with Dr. Emily Chen [{CHEN_TUE_815}]",
+            "Patient name: Jordan Lee",
+            "Note: Slot taken.",
+        ]
+```
+
+- [ ] **Step 2: Run `./check.sh tests/test_assistant_tools.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.assistant'`.
+
+- [ ] **Step 3: Implement `booking/outputs.py` and the parts of `booking/assistant.py` listed above.**
+
+- [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
+
+- [ ] **Step 5: Commit** `feat: assistant tools, output validator and call context`
+
+---
+
+### Task 7: The scheduling assistant agent
+
+**Files:**
+- Modify: `booking/assistant.py` (add `INSTRUCTIONS`, `assistant`, `Respond`, `run_assistant`)
+- Create: `tests/scripted.py`
+- Test: `tests/test_assistant.py`
+
+**Interfaces:**
+- Consumes: everything Task 6 produced.
+- Produces in `booking/assistant.py`:
+  - `INSTRUCTIONS: str`, covering spec §3.2 "Static": the role (scheduling line for one hospital, books new appointments for the caller only); the 5 departments with these examples — Primary Care: fever, cough or cold, general checkup, fatigue, feeling off; Neurology: headaches or migraines, dizziness, tingling hands, memory problems; Orthopedics: knee, back or joint pain, sprains, sports injuries; ENT: ear pain, sinus problems, sore throat, hearing loss; Cardiology: palpitations, high blood pressure, heart condition follow-up; the flow (propose one department and get a yes; if rejected, list the 5 once; still unclear -> `end_call` with `dept_unmatched`; ask the full name; ask days, times and any doctor preference; `find_slots`; `offer`; when the patient picks from the current offer, `propose_booking` with that slot id and the full name); each `end_call` reason and when to use it, naming every `EndReason` value; never rank or recommend doctors, read facts from `list_doctors`; only "whoever is soonest" drops a doctor preference; say any `find_slots` note and let the patient choose; a new constraint replaces the old one; clock times become parts of day; slots are 30 minutes; side questions -> `faq`, said word for word, then back to booking (an FAQ answer that leads to slots goes in the offer's intro); never state a time or doctor a lookup did not return; replies are spoken, one or two short sentences.
+  - `assistant = Agent(name="scheduling_assistant", deps_type=AssistantDeps, output_type=[ToolOutput(Say, name="say"), ToolOutput(Offer, name="offer"), ToolOutput(ProposeBooking, name="propose_booking"), ToolOutput(EndCall, name="end_call")], instructions=INSTRUCTIONS, retries={"tools": 2, "output": 2}, capabilities=[Caching()])` (no model; it is passed per run). If the installed version rejects the `retries` dict, use the equivalent separate tool and output retry settings and say so in the report. Register `call_context` with `assistant.instructions`, the three adapters with `assistant.tool`, and `check_output` with `assistant.output_validator`.
+  - `Respond = Callable[[str, AssistantDeps, list[ModelMessage]], tuple[AssistantOutput, list[ModelMessage]]]`
+  - `run_assistant(model: Model | str, request_limit: int = 6) -> Respond`. The returned function: clears `deps.state.faq_said`; runs `assistant.run_sync(text, deps=deps, message_history=history or None, model=model, usage_limits=UsageLimits(request_limit=request_limit))`; on `pydantic_ai.exceptions.AgentRunError` or `httpx.HTTPError` raises `AgentFailed(<exception class name>)` from it (the note is kept); on success sets `deps.state.note = None` and returns `(result.output, result.all_messages())`.
+- Produces `tests/scripted.py`:
+
+```python
+"""A scripted model for tests: each response is one tool call, or a list of them."""
+from __future__ import annotations
+
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+def call(tool: str, **args) -> ToolCallPart:
+    return ToolCallPart(tool_name=tool, args=args)
+
+
+class Script:
+    """Replays responses in order; records every request's messages and AgentInfo."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests: list[list] = []
+        self.infos: list[AgentInfo] = []
+        self.model = FunctionModel(self._respond)
+
+    def _respond(self, messages, info: AgentInfo) -> ModelResponse:
+        self.requests.append(messages)
+        self.infos.append(info)
+        if not self.responses:
+            raise AssertionError("Script exhausted")
+        parts = self.responses.pop(0)
+        return ModelResponse(parts=parts if isinstance(parts, list) else [parts])
+```
+
+- [ ] **Step 1: Write `tests/scripted.py`** as above, **then the failing tests** in `tests/test_assistant.py`
+
+```python
+from typing import get_args
+
+import pytest
+from scripted import Script, call
+
+from booking.assistant import INSTRUCTIONS, AssistantDeps, AssistantTools, CallState, run_assistant
+from booking.db import DEPARTMENTS
+from booking.faq import FAQ
+from booking.outputs import AgentFailed, EndReason, Offer, Say
+
+CHEN_TUE_8 = "d05:2026-12-08T08:00:00"
+CHEN_TUE_815 = "d05:2026-12-08T08:15:00"
+SEARCH_TUE = call("find_slots", department="Orthopedics", windows=[{"day": "tue", "part": "morning"}])
+
+
+def make_deps(booking, data_dir):
+    tools = AssistantTools(booking.find_slots, booking.soonest, booking.list_doctors,
+                           FAQ(data_dir / "faq.yaml").answer)
+    return AssistantDeps(tools, CallState("sess1"))
+
+
+class TestRun:
+    def test_lookup_then_offer(self, booking, data_dir):
+        deps = make_deps(booking, data_dir)
+        script = Script(SEARCH_TUE, call("offer", intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815]))
+        output, history = run_assistant(script.model)("Tuesday morning", deps, [])
+        assert output == Offer(intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815])
+        assert CHEN_TUE_8 in deps.state.seen
+        assert history and script.responses == []
+
+    def test_invented_slot_is_sent_back_to_the_model(self, booking, data_dir):
+        deps = make_deps(booking, data_dir)
+        script = Script(call("offer", intro="Here.", slot_ids=["d99:2026-12-08T08:00:00"]),
+                        SEARCH_TUE,
+                        call("offer", intro="Here.", slot_ids=[CHEN_TUE_8]))
+        output, _ = run_assistant(script.model)("Tuesday morning", deps, [])
+        assert output.slot_ids == [CHEN_TUE_8]
+        assert "Unknown slot id" in str(script.requests[1])
+
+    def test_history_carries_over(self, booking, data_dir):
+        deps = make_deps(booking, data_dir)
+        script = Script(call("say", text="That sounds like Orthopedics. Shall I look for times there?"),
+                        call("say", text="What's your full name?"))
+        respond = run_assistant(script.model)
+        _, history = respond("my knee hurts", deps, [])
+        respond("yes", deps, history)
+        assert "my knee hurts" in str(script.requests[1])
+
+    def test_call_state_reaches_the_model_and_the_note_is_cleared(self, booking, data_dir):
+        deps = make_deps(booking, data_dir)
+        deps.state.note = "Slot taken."
+        script = Script(call("say", text="Sorry about that."))
+        run_assistant(script.model)("yes", deps, [])
+        assert "Note: Slot taken." in str(script.requests[0])
+        assert deps.state.note is None
+
+    def test_faq_texts_reset_every_run(self, booking, data_dir):
+        deps = make_deps(booking, data_dir)
+        deps.state.faq_said = ["Appointments are 30 minutes."]
+        output, _ = run_assistant(Script(call("say", text="Hello.")).model)("hi", deps, [])
+        assert output == Say(text="Hello.")
+
+    def test_model_sees_three_tools_and_four_outputs(self, booking, data_dir):
+        script = Script(call("say", text="Hello."))
+        run_assistant(script.model)("hi", make_deps(booking, data_dir), [])
+        info = script.infos[0]
+        assert {t.name for t in info.function_tools} == {"find_slots", "list_doctors", "faq"}
+        assert {t.name for t in info.output_tools} == {"say", "offer", "propose_booking", "end_call"}
+
+
+class TestFailures:
+    def test_retries_used_up_raise_agent_failed(self, booking, data_dir):
+        script = Script(*[call("offer", intro="Here.", slot_ids=["bad"])] * 5)
+        with pytest.raises(AgentFailed):
+            run_assistant(script.model)("Tuesday morning", make_deps(booking, data_dir), [])
+        assert len(script.requests) == 3          # first try + 2 output retries
+
+    def test_usage_limit_raises_agent_failed(self, booking, data_dir):
+        script = Script(*[call("list_doctors")] * 10)
+        with pytest.raises(AgentFailed):
+            run_assistant(script.model)("who works there?", make_deps(booking, data_dir), [])
+        assert len(script.requests) <= 6
+
+    def test_note_survives_a_failed_run(self, booking, data_dir):
+        deps = make_deps(booking, data_dir)
+        deps.state.note = "Slot taken."
+        with pytest.raises(AgentFailed):
+            run_assistant(Script(*[call("offer", intro="x", slot_ids=["bad"])] * 5).model)("yes", deps, [])
+        assert deps.state.note == "Slot taken."
+
+
+class TestPrompt:
+    def test_names_every_department_and_end_reason(self):
+        for department in DEPARTMENTS:
+            assert department in INSTRUCTIONS
+        for reason in get_args(EndReason):
+            assert reason in INSTRUCTIONS
+```
+
+- [ ] **Step 2: Run `./check.sh tests/test_assistant.py`** — Expected: FAIL, `ImportError: cannot import name 'INSTRUCTIONS'`.
+
+- [ ] **Step 3: Implement `INSTRUCTIONS`, `assistant`, `Respond` and `run_assistant`.**
+
+- [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
+
+- [ ] **Step 5: Commit** `feat: scheduling assistant agent on pydantic-ai`
+
+---
+
+### Task 8: Confirm agent
+
+**Files:**
+- Create: `booking/confirm.py`
+- Test: `tests/test_confirm.py`
+
+**Interfaces:**
+- Consumes: `Confirm`, `AgentFailed` (Task 6); `tests/scripted.py` (Task 7).
+- Produces in `booking/confirm.py`:
+  - `CONFIRM_INSTRUCTIONS: str`: classify the patient's reply to a booking read-back. `yes` only for a clear, explicit agreement to book this exact slot ("yes", "yeah, book it", "that works"); `no` for a refusal or a request for something else; `unclear` for anything else, including questions, hesitation and conditional answers.
+  - `confirm_agent = Agent(name="confirm_agent", output_type=ToolOutput(Confirm, name="confirm"), instructions=CONFIRM_INSTRUCTIONS, retries={"output": 2}, capabilities=[Caching()])` (no tools, no model).
+  - `run_confirm(model: Model | str, request_limit: int = 3) -> Callable[[str, str], Confirm]`: the returned `confirm(text, read_back)` runs `confirm_agent.run_sync(f"Read-back: {read_back}\nPatient: {text}", model=model, usage_limits=UsageLimits(request_limit=request_limit))` and returns `.output`; `AgentRunError` or `httpx.HTTPError` -> `AgentFailed`.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_confirm.py`
+
+```python
+import pytest
+from scripted import Script, call
+
+from booking.confirm import CONFIRM_INSTRUCTIONS, run_confirm
+from booking.outputs import AgentFailed, Confirm
+
+READ_BACK = "To confirm: Jordan Lee, Tue Dec 8, 8:00 AM with Dr. Emily Chen in Orthopedics, 30 minutes. Shall I book it?"
+
+
+class TestConfirm:
+    def test_classifies_the_reply_against_the_read_back(self):
+        script = Script(call("confirm", answer="yes"))
+        assert run_confirm(script.model)("yeah, book it", READ_BACK) == Confirm(answer="yes")
+        assert "yeah, book it" in str(script.requests[0]) and "Shall I book it?" in str(script.requests[0])
+
+    def test_answer_outside_the_enum_is_retried(self):
+        script = Script(call("confirm", answer="maybe"), call("confirm", answer="unclear"))
+        assert run_confirm(script.model)("hmm", READ_BACK) == Confirm(answer="unclear")
+
+    def test_failure_raises_agent_failed(self):
+        with pytest.raises(AgentFailed):
+            run_confirm(Script(*[call("confirm", answer="maybe")] * 5).model)("hmm", READ_BACK)
+
+    def test_has_no_tools(self):
+        script = Script(call("confirm", answer="no"))
+        run_confirm(script.model)("no", READ_BACK)
+        assert script.infos[0].function_tools == []
+        assert [t.name for t in script.infos[0].output_tools] == ["confirm"]
+
+    def test_instructions_demand_an_explicit_yes(self):
+        assert "explicit" in CONFIRM_INSTRUCTIONS.lower()
+```
+
+- [ ] **Step 2: Run `./check.sh tests/test_confirm.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.confirm'`.
+
+- [ ] **Step 3: Implement `booking/confirm.py`.**
+
+- [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
+
+- [ ] **Step 5: Commit** `feat: confirm agent`
+
+---
+
+### Task 9: Call controller, part 1: tools, talking, endings, failures, budget
+
+**Files:**
+- Create: `booking/call.py`
+- Test: `tests/test_call.py`
+
+**Interfaces:**
+- Consumes: `AssistantTools`, `CallState`, `AssistantDeps`, `Respond` (Tasks 6-7); outputs and `AgentFailed` (Task 6); `BookResult`, `ToolTimeout`, `OfferedSlot`, `Window` (Task 4); `guard.check` (Task 5, tests only).
+- Produces in `booking/call.py`:
+  - `class Phase(str, Enum)`: `TALKING`, `CONFIRM_SLOT`, `BOOKED`, `DEFERRED`, `ESCALATED` (values equal names); `TERMINAL = {Phase.BOOKED, Phase.DEFERRED, Phase.ESCALATED}`.
+  - The `MSG_*` constants and `NOTE_TAKEN` from Global Constraints; `END_SCRIPTS = {"emergency": MSG_ESCALATED, "non_booking": MSG_DEFER_NON_BOOKING, "someone_else": MSG_DEFER_NON_BOOKING, "existing_appointment": MSG_DEFER_NON_BOOKING, "never_mind": MSG_GOODBYE, "dept_unmatched": MSG_DEFER_DEPT}`.
+  - `CallTools` dataclass: `red_flag: Callable[[str], str | None]`, `respond: Respond`, `confirm: Callable[[str, str], Confirm]`, `book: Callable[[str, str, str], BookResult]`, `lookups: AssistantTools`.
+  - `render_offer(intro: str, slots: list[OfferedSlot]) -> str`; `read_back(patient: str, slot: OfferedSlot) -> str` (`MSG_READ_BACK` with `slot.doctor.department`).
+  - `Call(tools: CallTools, session_id: str, trace: Callable[[dict], None] | None = None, *, max_turns: int = 14, max_book_attempts: int = 3)` with attributes `tools`, `session_id`, `phase`, `turns`, `history: list`, `failures`, `state: CallState`, `deps: AssistantDeps` (its `trace` is the call's trace), `appt_id: str | None`, `end_reason: str | None`; methods `greeting() -> str` and `handle(text: str) -> str`.
+  - Kit-style helpers: `_emit(event, **fields)` writes `{"session_id", "phase", "turn", "event", **fields}`; `_call(name, fn, *args)` emits `tool_call` with `tool`, `ok`, `latency_ms` (and `error` = exception class name when it raises, then re-raises); `_transition(phase, reason)` emits `transition` with `to`, `reason`; endings set `end_reason`.
+- Rules for `handle` (in order):
+  1. Phase in `TERMINAL` -> `MSG_CLOSED`; no tool calls; the turn is not counted.
+  2. `turns += 1`; emit `turn` with `chars=len(text)` (never the text itself).
+  3. `red_flag(text)` matches -> ESCALATED, `end_reason="red_flag"`, `MSG_ESCALATED`.
+  4. `turns > max_turns` -> DEFERRED, `end_reason="turn_budget"`, `MSG_DEFER_CALLBACK`.
+  5. TALKING -> `_talk(text)`; CONFIRM_SLOT -> `_confirm(text)` (Task 10; raise `NotImplementedError` until then).
+- Rules for `_talk(text)`:
+  - `respond(text, deps, history)` raises `AgentFailed` -> `failures += 1`, emit `error` with `tool="respond"`; 2 in a row -> DEFERRED, `end_reason="agent_failed"`, `MSG_DEFER_CALLBACK`; otherwise `MSG_DIDNT_CATCH`. `history` is unchanged.
+  - Success: `failures = 0`, `history` = the returned history, emit `output` with `kind` (`say`/`offer`/`propose_booking`/`end_call`), then:
+    - `Say` -> its text.
+    - `Offer` -> `state.offered = slot_ids`; `state.shown |= set(slot_ids)`; `render_offer(intro, [state.seen[i] for i in slot_ids])`.
+    - `ProposeBooking` -> `state.pending = state.seen[slot_id]`; `state.patient = patient_name.strip()`; transition CONFIRM_SLOT (reason `"proposed"`); `read_back(...)`.
+    - `EndCall` -> ESCALATED when `reason == "emergency"`, else DEFERRED; `end_reason = reason`; `END_SCRIPTS[reason]`.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_call.py`
 
 ```python
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
-from booking.booking_agent import BookingAgent, BookResult, DoctorFilter, ToolTimeout, Window
-from booking.conversation import (MSG_CLOSED, MSG_DEFER_CALLBACK, MSG_DEFER_NON_BOOKING, MSG_ESCALATED,
-                                  MSG_GOODBYE, MSG_GREETING, Conversation, ConversationTools, State)
-from booking.extractor import Complaint, Confirm, ExtractionError, NameReply, OfferReply, TimesReply
-from booking.faq import FAQ
+from booking.assistant import AssistantTools
+from booking.booking_agent import BookResult, ToolTimeout, Window
+from booking.call import (MSG_CLOSED, MSG_DEFER_CALLBACK, MSG_DEFER_DEPT, MSG_DEFER_NON_BOOKING, MSG_DIDNT_CATCH,
+                          MSG_ESCALATED, MSG_GOODBYE, MSG_GREETING, Call, CallTools, Phase)
 from booking.guard import check
-from booking.phraser import plain_phrase
+from booking.outputs import AgentFailed, Confirm, EndCall, Offer, ProposeBooking, Say
 
-FAQ_FILE = Path(__file__).resolve().parent.parent / "data" / "faq.yaml"
+CHEN_TUE_8 = "d05:2026-12-08T08:00:00"
+CHEN_TUE_815 = "d05:2026-12-08T08:15:00"
+CHEN_TUE_830 = "d05:2026-12-08T08:30:00"
 
 
-# ====================================================================== helpers
-class ScriptedUnderstanding:
-    """Stands in for the five LLM-backed understand tools. Each call returns the next scripted
-    reply; a scripted exception is raised instead. Records (tool, text)."""
+# helpers
+class ScriptedRespond:
+    """Stands in for the assistant. Each call registers the Orthopedics Tuesday-morning slots
+    as if looked up, then returns the next output, or raises it when it is an exception."""
 
-    def __init__(self, script):
-        self.script = list(script)
+    def __init__(self, booking, outputs):
+        self.booking = booking
+        self.outputs = list(outputs)
+        self.calls, self.notes = [], []
+
+    def __call__(self, text, deps, history):
+        self.calls.append(text)
+        self.notes.append(deps.state.note)
+        for slot in self.booking.find_slots("Orthopedics", [Window("tue", "morning")], 3):
+            deps.state.seen[slot.slot_id] = slot
+        output = self.outputs.pop(0)
+        if isinstance(output, Exception):
+            raise output
+        return output, history + [text]
+
+
+class ScriptedConfirm:
+    def __init__(self, answers):
+        self.answers = list(answers)
         self.calls = []
 
-    def _next(self, tool, text):
-        self.calls.append((tool, text))
-        item = self.script.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    def classify_department(self, text):
-        return self._next("classify_department", text)
-
-    def extract_name(self, text):
-        return self._next("extract_name", text)
-
-    def extract_times(self, text):
-        return self._next("extract_times", text)
-
-    def classify_reply(self, text, offered):
-        return self._next("classify_reply", text)
-
-    def confirm(self, text, options):
-        return self._next("confirm", text)
+    def __call__(self, text, read_back):
+        self.calls.append((text, read_back))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Confirm(answer=answer)
 
 
-def make_conv(booking, script=(), events=None, max_turns=12, **tool_overrides):
-    """Real booking agent, guard and FAQ; scripted understanding; plain phrasing.
-    Swap any tool by keyword: make_conv(booking, [...], book=FakeBook(booking.book, ...))."""
-    heard = ScriptedUnderstanding(script)
-    tools = ConversationTools(
+def make_call(booking, outputs=(), confirms=(), events=None, max_turns=14, **overrides):
+    tools = CallTools(
         red_flag=check,
-        classify_department=heard.classify_department,
-        extract_name=heard.extract_name,
-        extract_times=heard.extract_times,
-        classify_reply=heard.classify_reply,
-        confirm=heard.confirm,
-        find_slots=booking.find_slots,
-        soonest=booking.soonest,
-        list_doctors=booking.list_doctors,
+        respond=ScriptedRespond(booking, outputs),
+        confirm=ScriptedConfirm(confirms),
         book=booking.book,
-        faq=FAQ(FAQ_FILE).answer,
-        phrase=plain_phrase,
+        lookups=AssistantTools(booking.find_slots, booking.soonest, booking.list_doctors, lambda topic, values: ""),
     )
     trace = events.append if events is not None else None
-    conv = Conversation(replace(tools, **tool_overrides), "sess1", trace=trace, max_turns=max_turns)
-    return conv, heard
+    return Call(replace(tools, **overrides), "sess1", trace, max_turns=max_turns)
 
 
-# ====================================================================== intake
-class TestIntake:
-    def test_greeting_is_fixed_text(self, booking):
-        conv, _ = make_conv(booking)
-        turn = conv.greeting()
-        assert (turn.kind, turn.text, conv.state) == ("ask_complaint", MSG_GREETING, State.TRIAGE)
-
-    def test_complaint_proposes_a_department(self, booking):
-        conv, _ = make_conv(booking, [Complaint("Orthopedics", None)])
-        turn = conv.handle("my knee hurts")
-        assert (turn.state, turn.kind, turn.data["department"]) == (State.CONFIRM_DEPT, "confirm_dept", "Orthopedics")
-
-    def test_unsure_classifier_lists_departments(self, booking):
-        conv, _ = make_conv(booking, [Complaint(None, None)])
-        turn = conv.handle("I feel off")
-        assert (turn.state, turn.kind) == (State.CONFIRM_DEPT, "list_departments")
-        assert turn.data["departments"] == ["Primary Care", "Neurology", "Orthopedics", "ENT", "Cardiology"]
-
-    def test_yes_asks_for_the_name(self, booking):
-        conv, _ = make_conv(booking, [Complaint("Orthopedics", None), Confirm("yes", None)])
-        conv.handle("my knee hurts")
-        assert conv.handle("yes").kind == "ask_name"
-        assert conv.state == State.COLLECT_NAME
-
-    def test_no_lists_departments_then_patient_picks(self, booking):
-        conv, _ = make_conv(booking, [Complaint("Neurology", None), Confirm("no", None), Confirm("no", "ENT")])
-        conv.handle("my head hurts")
-        assert conv.handle("no").kind == "list_departments"
-        conv.handle("no, ENT please")
-        assert conv.state == State.COLLECT_NAME and conv.department == "ENT"
-
-    def test_name_then_times(self, booking):
-        conv, _ = make_conv(booking, [Complaint("ENT", None), Confirm("yes", None), NameReply("Jane Doe", False)])
-        conv.handle("my sinuses")
-        conv.handle("yes")
-        turn = conv.handle("Jane Doe")
-        assert (turn.state, turn.kind, conv.patient) == (State.COLLECT_TIMES, "ask_times", "Jane Doe")
+PROPOSE_CHEN_8 = ProposeBooking(slot_id=CHEN_TUE_8, patient_name=" Jordan Lee ")
 
 
-class TestUnclear:
-    def test_department_no_twice_defers(self, booking):
-        conv, _ = make_conv(booking, [Complaint("Neurology", None), Confirm("no", None), Confirm("no", None)])
-        conv.handle("my head hurts")
-        conv.handle("no")
-        assert conv.handle("no").text == MSG_DEFER_CALLBACK
+class TestTalking:
+    def test_greeting(self, booking):
+        assert make_call(booking).greeting() == MSG_GREETING
 
-    def test_department_unclear_twice_defers(self, booking):
-        conv, _ = make_conv(booking, [Complaint("Neurology", None), Confirm("unclear", None), Confirm("unclear", None)])
-        conv.handle("my head hurts")
-        assert conv.handle("eh").kind == "reask"
-        assert conv.handle("hm").state == State.DEFERRED
+    def test_say_is_spoken_as_is(self, booking):
+        call = make_call(booking, [Say(text="That sounds like Orthopedics. Shall I look for times there?")])
+        assert call.handle("my knee hurts") == "That sounds like Orthopedics. Shall I look for times there?"
+        assert call.phase == Phase.TALKING
 
-    def test_name_unclear_reasks_once_then_defers(self, booking):
-        conv, _ = make_conv(booking, [Complaint("ENT", None), Confirm("yes", None),
-                                      NameReply(None, False), NameReply(None, False)])
-        conv.handle("my sinuses")
-        conv.handle("yes")
-        assert conv.handle("um").kind == "reask"
-        assert conv.handle("um").state == State.DEFERRED
+    def test_offer_is_rendered_by_code(self, booking):
+        call = make_call(booking, [Offer(intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815])])
+        assert call.handle("Tuesday morning") == (
+            "Here are Tuesday mornings. 1. Tue Dec 8, 8:00 AM with Dr. Emily Chen. "
+            "2. Tue Dec 8, 8:15 AM with Dr. Emily Chen. Which works for you?")
+        assert call.state.offered == [CHEN_TUE_8, CHEN_TUE_815]
+        assert call.state.shown == {CHEN_TUE_8, CHEN_TUE_815}
+
+    def test_proposal_is_read_back_by_code(self, booking):
+        call = make_call(booking, [PROPOSE_CHEN_8])
+        assert call.handle("the first one") == (
+            "To confirm: Jordan Lee, Tue Dec 8, 8:00 AM with Dr. Emily Chen in Orthopedics, 30 minutes. Shall I book it?")
+        assert call.phase == Phase.CONFIRM_SLOT
+        assert call.state.pending.slot_id == CHEN_TUE_8 and call.state.patient == "Jordan Lee"
+
+    def test_yes_while_talking_never_books(self, booking):
+        booked = []
+        call = make_call(booking, [Say(text="Shall I look for times?"), Say(text="What's your full name?")],
+                         book=lambda *args: booked.append(args))
+        call.handle("my knee hurts")
+        call.handle("yes")
+        assert booked == [] and call.phase == Phase.TALKING
+
+    def test_history_is_kept_between_turns(self, booking):
+        call = make_call(booking, [Say(text="a"), Say(text="b")])
+        call.handle("my knee hurts")
+        call.handle("yes")
+        assert call.history == ["my knee hurts", "yes"]
 
 
-class TestDeferrals:
-    @pytest.mark.parametrize("reason", ["refill", "cancel", "someone_else", "billing", "other"])
-    def test_non_booking_ends_the_call(self, booking, reason):
-        conv, _ = make_conv(booking, [Complaint(None, reason)])
-        turn = conv.handle("not a booking")
-        assert (turn.state, turn.text, turn.data["reason"]) == (State.DEFERRED, MSG_DEFER_NON_BOOKING, "non_booking")
+class TestEndings:
+    @pytest.mark.parametrize("reason, phase, script", [
+        ("emergency", Phase.ESCALATED, MSG_ESCALATED),
+        ("non_booking", Phase.DEFERRED, MSG_DEFER_NON_BOOKING),
+        ("someone_else", Phase.DEFERRED, MSG_DEFER_NON_BOOKING),
+        ("existing_appointment", Phase.DEFERRED, MSG_DEFER_NON_BOOKING),
+        ("never_mind", Phase.DEFERRED, MSG_GOODBYE),
+        ("dept_unmatched", Phase.DEFERRED, MSG_DEFER_DEPT),
+    ])
+    def test_end_call_uses_the_fixed_script(self, booking, reason, phase, script):
+        call = make_call(booking, [EndCall(reason=reason)])
+        assert call.handle("...") == script
+        assert call.phase == phase and call.end_reason == reason
 
-    def test_booking_for_someone_else_ends_the_call(self, booking):
-        conv, _ = make_conv(booking, [Complaint("ENT", None), Confirm("yes", None), NameReply(None, True)])
-        conv.handle("ear ache")
-        conv.handle("yes")
-        assert conv.handle("it's for my kid").text == MSG_DEFER_NON_BOOKING
-
-    def test_never_mind_says_goodbye(self, booking):
-        conv, _ = make_conv(booking, [Complaint("ENT", None), Confirm("cancel", None)])
-        conv.handle("ear ache")
-        turn = conv.handle("never mind")
-        assert (turn.state, turn.text, turn.data["reason"]) == (State.DEFERRED, MSG_GOODBYE, "cancel")
-
-    def test_closed_after_the_call_ends(self, booking):
-        conv, _ = make_conv(booking, [Complaint(None, "billing")])
-        conv.handle("a billing question")
-        turn = conv.handle("hello?")
-        assert (turn.kind, turn.text) == ("closed", MSG_CLOSED)
+    def test_closed_after_the_end(self, booking):
+        call = make_call(booking, [EndCall(reason="non_booking")])
+        call.handle("I need a refill")
+        assert call.handle("hello?") == MSG_CLOSED
+        assert call.tools.respond.calls == ["I need a refill"]
 
 
 class TestSafety:
-    @pytest.mark.parametrize("text", ["I have chest pain", "I can't breathe", "I want to kill myself"])
-    def test_red_flag_skips_every_other_tool(self, booking, text):
-        events = []
-        conv, heard = make_conv(booking, events=events)
-        turn = conv.handle(text)
-        assert (turn.state, turn.text) == (State.ESCALATED, MSG_ESCALATED)
-        assert heard.calls == []
-        assert [e["tool"] for e in events if e["event"] == "tool_call"] == ["red_flag"]
+    def test_red_flag_skips_the_assistant(self, booking):
+        call = make_call(booking, [Say(text="never said")])
+        assert call.handle("I have chest pain") == MSG_ESCALATED
+        assert call.phase == Phase.ESCALATED and call.end_reason == "red_flag"
+        assert call.tools.respond.calls == []
 
-    def test_red_flag_mid_conversation(self, booking):
-        conv, _ = make_conv(booking, [Complaint("Orthopedics", None)])
-        conv.handle("my knee hurts")
-        assert conv.handle("actually my chest hurts").state == State.ESCALATED
+    def test_red_flag_mid_call(self, booking):
+        call = make_call(booking, [Say(text="What days work?")])
+        call.handle("my knee hurts")
+        assert call.handle("actually my chest hurts") == MSG_ESCALATED
 
-    def test_red_flag_tool_is_swappable(self, booking):
-        conv, _ = make_conv(booking, red_flag=lambda text: "test" if "banana" in text else None)
-        assert conv.handle("banana").state == State.ESCALATED
-
-    def test_fixed_scripts_never_go_through_phrase(self, booking):
-        def no_phrase(kind, data):
-            pytest.fail(f"phrased fixed text: {kind}")
-        escalate, _ = make_conv(booking, phrase=no_phrase)
-        defer, _ = make_conv(booking, [Complaint(None, "refill")], phrase=no_phrase)
-        assert escalate.greeting().text == MSG_GREETING
-        assert escalate.handle("chest pain").text == MSG_ESCALATED
-        assert defer.handle("a refill").text == MSG_DEFER_NON_BOOKING
+    def test_red_flag_check_is_swappable(self, booking):
+        call = make_call(booking, red_flag=lambda text: "custom" if "banana" in text else None)
+        assert call.handle("banana") == MSG_ESCALATED
 
 
-class TestFailureModes:
-    def test_bad_extraction_reasks_then_defers(self, booking):
-        conv, _ = make_conv(booking, [ExtractionError("bad"), ExtractionError("bad")])
-        assert conv.handle("uh").kind == "reask"
-        assert conv.state == State.TRIAGE
-        assert conv.handle("uh again").text == MSG_DEFER_CALLBACK
+class TestAgentFailures:
+    def test_first_failure_asks_again(self, booking):
+        call = make_call(booking, [AgentFailed("UnexpectedModelBehavior")])
+        assert call.handle("my knee hurts") == MSG_DIDNT_CATCH
+        assert call.phase == Phase.TALKING and call.history == []
 
-    def test_bad_then_good_extraction_recovers(self, booking):
-        conv, _ = make_conv(booking, [ExtractionError("bad"), Complaint("ENT", None)])
-        conv.handle("uh")
-        conv.handle("my sinuses")
-        assert conv.state == State.CONFIRM_DEPT
+    def test_second_failure_in_a_row_defers(self, booking):
+        call = make_call(booking, [AgentFailed("x"), AgentFailed("x")])
+        call.handle("my knee hurts")
+        assert call.handle("my knee hurts") == MSG_DEFER_CALLBACK
+        assert call.phase == Phase.DEFERRED and call.end_reason == "agent_failed"
+
+    def test_failure_count_resets_after_success(self, booking):
+        call = make_call(booking, [AgentFailed("x"), Say(text="ok"), AgentFailed("x")])
+        call.handle("a")
+        call.handle("b")
+        assert call.handle("c") == MSG_DIDNT_CATCH
+        assert call.phase == Phase.TALKING
+
+
+class TestTurnBudget:
+    def test_fourteen_turns_served_the_fifteenth_defers(self, booking):
+        call = make_call(booking, [Say(text="ok")] * 14)
+        assert [call.handle("hmm") for _ in range(14)] == ["ok"] * 14
+        assert call.handle("hmm") == MSG_DEFER_CALLBACK
+        assert call.phase == Phase.DEFERRED and call.end_reason == "turn_budget"
+        assert len(call.tools.respond.calls) == 14
+
+    def test_budget_is_configurable(self, booking):
+        call = make_call(booking, [Say(text="ok")] * 2, max_turns=2)
+        call.handle("a")
+        call.handle("b")
+        assert call.handle("c") == MSG_DEFER_CALLBACK
 ```
 
-- [ ] **Step 2: Run `./check.sh tests/test_conversation.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.conversation'`.
-- [ ] **Step 3: Implement `ConversationTools`, `State`, `Turn`, the messages, `QUESTIONS`, and `Conversation` for the rules above.**
+- [ ] **Step 2: Run `./check.sh tests/test_call.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.call'`.
+
+- [ ] **Step 3: Implement `booking/call.py`** for the rules above.
+
 - [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
-- [ ] **Step 5: Commit** `feat: conversation agent tools, intake and safety`
+
+- [ ] **Step 5: Commit** `feat: call controller with phases, endings, failures and turn budget`
 
 ---
 
-### Task 9: Conversation agent, part 2: times, offers, doctor choice, side questions
+### Task 10: Call controller, part 2: confirm, book, booking failures, trace
 
 **Files:**
-- Modify: `booking/conversation.py`, `tests/test_conversation.py` (add helpers under `# helpers`, add classes)
+- Modify: `booking/call.py`, `tests/test_call.py` (add `FakeBook` under `# helpers`, append classes)
 
 **Interfaces:**
-- Consumes: Task 8; `OfferedSlot.label()`, `.time_label()` (Task 4); `Doctor.facts()` (Task 3).
-- Produces kinds: `offer` (`slots: list[str]` labels, `widened: bool`, `question`), `reoffer` (`slots`, `question`), `trade_off` (`preferred`, `soonest` labels, `question`), `doctors` (`doctors: list[str]` facts, `note` in `None | "other_department" | "no_match"`, `slots`), `faq` (`answer`, `slots`), `confirm_slot` (`slot` label, `department`, `question`), `ask_times` after "none of those".
-- Rules (spec §3.2-3.3, pinned here):
-  - **`TimesReply` precedence**: `cancel` -> DEFERRED `cancel`; else `faq_topic` -> FAQ; else `ask_doctors` -> doctors; else any of `windows` / `soonest` / `doctor_filter` -> apply them together and query; nothing set -> `reask`.
-  - **Query** `_offer()`: ask `find_slots(department, windows, offer_n + len(shown) + len(rejected), doctor_filter)`, drop `shown` and `rejected` slot_ids, keep the first `offer_n`. `shown` is the set of slot_ids offered since the last new query and resets on every new query (new windows, filter, soonest). Empty with non-empty windows -> query again with `windows=[]` and `widened=True`.
-  - **Trade-off**: when `doctor_filter` is set and the first filtered slot starts more than `tradeoff_days` after `find_slots(department, windows, 1, None)[0]`, return `trade_off` and set `offered = [preferred, department_soonest]`.
-  - **Doctor filter with nobody in the department**: `note = "other_department"` if the filter has a `name` matching `list_doctors(None, filter)`, else `"no_match"`; `doctors` = the department's doctors' `facts()`; clear the filter; state unchanged.
-  - **Pick**: `index` is 1-based against `offered`; out of range -> `reoffer`. `description` matches a slot when the doctor's last name is a word in it, or the slot's `time_label()` appears with word boundaries; exactly one match -> CONFIRM_SLOT, otherwise `reoffer`.
-  - **More**: next `offer_n` not in `shown`; nothing left -> `reoffer` the current set.
-  - **Windows** reply replaces `self.windows`; **soonest** sets `windows=[]` and `doctor_filter=None` (the only way the filter is dropped).
-  - **FAQ** values: `soonest` = `soonest(department, None).label()`, `dept`, `address="100 Hospital Way"`, and for `np_pa` the NP's name. `urgency` and `waitlist` -> `offered=[department soonest]`; `np_pa` -> `offered=[soonest(department, DoctorFilter(role="NP"))]`, or topic `np_pa_none` and keep the offers when the department has no NP; `fasting` -> `windows=[Window("any", "morning")]` and a new query. Those four set state OFFER. Other topics keep state and `slots`.
-  - **Ask doctors**: `doctors` = department's `facts()`, `note=None`; state unchanged.
+- Consumes: Task 9.
+- Rules for `_confirm(text)`:
+  - `confirm(text, read_back(patient, pending))`; `AgentFailed` -> emit `error` with `tool="confirm"` and treat as `unclear`.
+  - `yes` -> `_book(text)`.
+  - `no` -> add `pending.slot_id` to `state.declined`; `pending = None`; transition TALKING (reason `"declined"`); return `_talk(text)` (the assistant hears the patient's own words).
+  - `unclear` -> `MSG_REASK.format(label=pending.label())`; phase unchanged.
+- Rules for `_book(text)`: `key = f"{session_id}:{slot.slot_id}"`; up to `max_book_attempts` calls of `book(slot.slot_id, key, state.patient)`, the same key every time; `ToolTimeout` -> emit `retry` with `tool="book"`, `attempt`, and try again.
+  - `booked` -> `appt_id`; transition BOOKED (reason `"booked"`); `MSG_BOOKED.format(label=..., appt_id=...)`.
+  - `slot_taken` -> add to `declined`; `pending = None`; `state.note = NOTE_TAKEN.format(label=slot.label())`; transition TALKING (reason `"slot_taken"`); return `_talk(text)` (re-offer in the same turn).
+  - `unknown_slot` -> emit `error` with `tool="book"`, `status="unknown_slot"`; DEFERRED, `end_reason="unknown_slot"`, `MSG_DEFER_CALLBACK`.
+  - Attempts used up -> DEFERRED, `end_reason="book_failed"`, `MSG_DEFER_CALLBACK`.
 
-- [ ] **Step 1: Add helpers** under `# helpers` in `tests/test_conversation.py`
-
-```python
-PATEL_MON_8 = "Mon Dec 7, 8:00 AM with Dr. Anil Patel"
-LOPEZ_FRI_9 = "Fri Dec 11, 9:00 AM with Dr. Maria Lopez"
-CHEN_TUE_8 = "Tue Dec 8, 8:00 AM with Dr. Emily Chen"
-
-
-def times(**over):
-    data = dict(windows=(), soonest=False, doctor_filter=None, ask_doctors=False, faq_topic=None, cancel=False)
-    data.update(over)
-    return TimesReply(**data)
-
-
-def reply(kind, **over):
-    data = dict(kind=kind, index=None, description=None, windows=(), doctor_filter=None, faq_topic=None)
-    data.update(over)
-    return OfferReply(**data)
-
-
-def drive_to_times(booking, department, script=(), **kw):
-    """A conversation already in COLLECT_TIMES for `department`, patient Jane Doe (turn 1 used)."""
-    intake = [Complaint(department, None), Confirm("yes", None), NameReply("Jane Doe", False)]
-    conv, heard = make_conv(booking, intake + list(script), **kw)
-    for text in ("my complaint", "yes", "Jane Doe"):
-        conv.handle(text)
-    assert conv.state == State.COLLECT_TIMES
-    return conv, heard
-```
-
-- [ ] **Step 2: Write the failing tests** (append to `tests/test_conversation.py`)
+- [ ] **Step 1: Add `FakeBook`** under `# helpers` in `tests/test_call.py`
 
 ```python
-# ====================================================================== negotiation
-class TestTimes:
-    def test_windows_offer_three(self, booking):
-        conv, _ = drive_to_times(booking, "Orthopedics", [times(windows=(Window("tue", "morning"),))])
-        turn = conv.handle("Tuesday morning")
-        assert (turn.state, turn.kind, turn.data["widened"]) == (State.OFFER, "offer", False)
-        assert turn.data["slots"] == [CHEN_TUE_8, "Tue Dec 8, 8:15 AM with Dr. Emily Chen",
-                                      "Tue Dec 8, 8:30 AM with Dr. Emily Chen"]
-
-    def test_first_available(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True)])
-        assert conv.handle("what's your first available?").data["slots"][0] == PATEL_MON_8
-
-    @pytest.mark.parametrize("window", [Window("sat", "any"), Window("any", "evening")])
-    def test_empty_window_is_said_and_widened(self, booking, window):
-        conv, _ = drive_to_times(booking, "Neurology", [times(windows=(window,))])
-        turn = conv.handle("Saturdays? or after 5?")
-        assert turn.data["widened"] is True and turn.data["slots"][0] == PATEL_MON_8
-
-    def test_unclear_times_reasks(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times()])
-        turn = conv.handle("hmm")
-        assert (turn.state, turn.kind) == (State.COLLECT_TIMES, "reask")
-
-    def test_never_mind_says_goodbye(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(cancel=True)])
-        assert conv.handle("forget it").text == MSG_GOODBYE
-
-
-class TestPicking:
-    def test_pick_by_number(self, booking):
-        conv, _ = drive_to_times(booking, "Orthopedics",
-                                 [times(windows=(Window("tue", "morning"),)), reply("pick", index=2)])
-        conv.handle("Tuesday morning")
-        turn = conv.handle("the second one")
-        assert (turn.state, turn.data["slot"]) == (State.CONFIRM_SLOT, "Tue Dec 8, 8:15 AM with Dr. Emily Chen")
-
-    def test_pick_by_time(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True), reply("pick", description="the 8:15 one")])
-        conv.handle("first available")
-        assert conv.handle("8:15").data["slot"] == "Mon Dec 7, 8:15 AM with Dr. Anil Patel"
-
-    @pytest.mark.parametrize("pick", [
-        reply("pick", index=7),
-        reply("pick", index=0),
-        reply("pick", description="the one with Dr. Patel"),   # matches all three
-        reply("pick", description="the Friday one"),            # matches none
-        reply("unclear"),
-    ])
-    def test_bad_pick_reoffers_same_slots(self, booking, pick):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True), pick])
-        first = conv.handle("first available").data["slots"]
-        turn = conv.handle("that one")
-        assert (turn.state, turn.kind, turn.data["slots"]) == (State.OFFER, "reoffer", first)
-
-    def test_none_of_those_asks_again(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True), reply("reject_all")])
-        conv.handle("first available")
-        turn = conv.handle("none of those")
-        assert (turn.state, turn.kind) == (State.COLLECT_TIMES, "ask_times")
-
-    def test_more_gives_the_next_three(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True), reply("more")])
-        first = conv.handle("first available").data["slots"]
-        later = conv.handle("anything later?").data["slots"]
-        assert len(later) == 3 and not set(later) & set(first)
-
-    def test_more_skips_nobody_at_the_same_time(self, booking):
-        # Primary Care opens with Kim 8:00, Okafor 8:00, Kim 8:15; Okafor 8:15 must come next
-        conv, _ = drive_to_times(booking, "Primary Care", [times(soonest=True), reply("more")])
-        conv.handle("first available")
-        assert conv.handle("later?").data["slots"][0] == "Mon Dec 7, 8:15 AM with James Okafor"
-
-    def test_more_when_nothing_is_left_reoffers(self, booking):
-        # Cardiology Tuesday mornings: 30 slots over two weeks = the first offer + 9 pages
-        script = [times(windows=(Window("tue", "morning"),))] + [reply("more")] * 10
-        conv, _ = drive_to_times(booking, "Cardiology", script, max_turns=100)
-        conv.handle("Tuesday morning")
-        kinds = [conv.handle("more?").kind for _ in range(10)]
-        assert kinds == ["offer"] * 9 + ["reoffer"]
-
-    def test_new_windows_replace_old_ones(self, booking):
-        conv, _ = drive_to_times(booking, "Orthopedics", [times(windows=(Window("tue", "morning"),)),
-                                                          reply("windows", windows=(Window("wed", "afternoon"),))])
-        conv.handle("Tuesday morning")
-        turn = conv.handle("actually Wednesday afternoon")
-        assert all(s.startswith("Wed Dec 9") for s in turn.data["slots"])
-        assert conv.windows == [Window("wed", "afternoon")]
-
-
-class TestDoctorChoice:
-    def test_preferred_doctor_much_later_states_the_trade_off(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(doctor_filter=DoctorFilter(gender="F"))])
-        turn = conv.handle("a female doctor, please")
-        assert (turn.state, turn.kind) == (State.OFFER, "trade_off")
-        assert (turn.data["preferred"], turn.data["soonest"]) == (LOPEZ_FRI_9, PATEL_MON_8)
-
-    def test_waiting_for_the_preferred_doctor_keeps_her(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(doctor_filter=DoctorFilter(gender="F")),
-                                                        reply("pick", description="I'll wait for Dr. Lopez")])
-        conv.handle("a female doctor")
-        assert conv.handle("I'll wait").data["slot"] == LOPEZ_FRI_9
-
-    def test_only_whoever_is_soonest_drops_the_preference(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(doctor_filter=DoctorFilter(gender="F")), reply("soonest")])
-        conv.handle("a female doctor")
-        turn = conv.handle("whoever is soonest is fine")
-        assert conv.doctor_filter is None and turn.data["slots"][0] == PATEL_MON_8
-
-    def test_no_trade_off_within_two_days(self, booking):
-        conv, _ = drive_to_times(booking, "Orthopedics", [times(doctor_filter=DoctorFilter(name="Lee"))])
-        turn = conv.handle("Dr. Lee please")    # Lee Mon 1:00 PM vs Chen Mon 8:00 AM
-        assert turn.kind == "offer" and turn.data["slots"][0] == "Mon Dec 7, 1:00 PM with Dr. David Lee"
-
-    def test_doctor_in_another_department(self, booking):
-        conv, _ = drive_to_times(booking, "Orthopedics", [times(doctor_filter=DoctorFilter(name="Haddad"))])
-        turn = conv.handle("Dr. Haddad")
-        assert (turn.state, turn.kind, turn.data["note"]) == (State.COLLECT_TIMES, "doctors", "other_department")
-        assert [d.split(",")[0] for d in turn.data["doctors"]] == ["Dr. Emily Chen", "Dr. David Lee"]
-        assert conv.department == "Orthopedics" and conv.doctor_filter is None
-
-    def test_nobody_matches(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(doctor_filter=DoctorFilter(language="Mandarin"))])
-        turn = conv.handle("someone who speaks Mandarin")
-        assert (turn.kind, turn.data["note"], len(turn.data["doctors"])) == ("doctors", "no_match", 2)
-
-    def test_who_handles_reads_facts_only(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(ask_doctors=True)])
-        turn = conv.handle("who handles migraines?")
-        assert turn.data["doctors"][0] == "Dr. Maria Lopez, MD, speaks English and Spanish, focus: migraine, concussion"
-        assert turn.data["note"] is None and conv.state == State.COLLECT_TIMES
-
-
-class TestSideQuestions:
-    def test_answers_and_keeps_the_offers(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True),
-                                                        reply("ask_faq", faq_topic="visit_length"),
-                                                        reply("ask_faq", faq_topic="cancel_policy")])
-        first = conv.handle("first available").data["slots"]
-        a = conv.handle("how long is it?")
-        b = conv.handle("is there a cancel fee?")
-        assert (a.kind, a.data["answer"], a.data["slots"]) == ("faq", "Appointments are 30 minutes.", first)
-        assert b.data["answer"] == "No fee with 24 hours' notice." and conv.state == State.OFFER
-
-    def test_before_any_offer(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(faq_topic="insurance")])
-        turn = conv.handle("do you take my insurance?")
-        assert (turn.kind, turn.data["slots"], conv.state) == ("faq", [], State.COLLECT_TIMES)
-
-    def test_urgency_points_to_911_and_offers_the_soonest(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(windows=(Window("fri", "any"),)),
-                                                        reply("ask_faq", faq_topic="urgency")])
-        conv.handle("Fridays")
-        turn = conv.handle("it's getting worse, nothing sooner?")
-        assert "911" in turn.data["answer"] and turn.data["slots"] == [PATEL_MON_8]
-
-    def test_nurse_practitioner(self, booking):
-        conv, _ = drive_to_times(booking, "Primary Care", [times(soonest=True), reply("ask_faq", faq_topic="np_pa")])
-        conv.handle("first available")
-        assert conv.handle("can I see the NP?").data["slots"] == ["Mon Dec 7, 8:00 AM with James Okafor"]
-
-    def test_no_nurse_practitioner_in_the_department(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True), reply("ask_faq", faq_topic="np_pa")])
-        first = conv.handle("first available").data["slots"]
-        turn = conv.handle("can I see the NP?")
-        assert "Neurology" in turn.data["answer"] and turn.data["slots"] == first
-
-    def test_fasting_offers_mornings(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(windows=(Window("mon", "afternoon"),)),
-                                                        reply("ask_faq", faq_topic="fasting")])
-        conv.handle("Monday afternoon")
-        turn = conv.handle("do I need to fast?")
-        assert turn.data["slots"][0] == PATEL_MON_8 and conv.windows == [Window("any", "morning")]
-```
-
-- [ ] **Step 3: Run `./check.sh tests/test_conversation.py`** — Expected: the Task 8 classes pass; the new classes FAIL with `NotImplementedError`.
-- [ ] **Step 4: Implement COLLECT_TIMES and OFFER** per the rules above.
-- [ ] **Step 5: Run `./check.sh`** — Expected: all passed.
-- [ ] **Step 6: Commit** `feat: slot negotiation, doctor choice, side questions`
-
----
-
-### Task 10: Conversation agent, part 3: confirm, book, failures, budget, trace
-
-**Files:**
-- Modify: `booking/conversation.py`, `tests/test_conversation.py` (add helpers, add classes)
-
-**Interfaces:**
-- Consumes: Task 9; `BookResult`, `ToolTimeout` (Task 4).
-- Produces kinds: `booked` (`slot`, `appt_id`; phrased), `slot_taken` (`slots`, `question`). Idempotency key `f"{session_id}:{slot_id}"`, identical on every retry.
-- Rules: CONFIRM_SLOT calls `confirm(text, ())`. `yes` -> `book` up to 3 attempts; each `ToolTimeout` emits `retry` and tries again with the same key; 3 timeouts -> DEFERRED `callback`. `booked` -> BOOKED (terminal), `booking_id` set. `slot_taken` -> add to `rejected`, re-query, kind `slot_taken`, state OFFER. `unknown_slot` -> emit `error`, DEFERRED `callback`. `no` -> add `chosen` to `rejected`, re-query, OFFER. `unclear` -> `reask`, never books. `cancel` -> DEFERRED `cancel`. Turn budget: from the name turn on, every `handle` after the red-flag check increments a counter; when it exceeds `max_turns` -> DEFERRED `callback` before calling any understand tool.
-
-- [ ] **Step 1: Add helpers** under `# helpers`
-
-```python
-PATEL_KEY = "sess1:d04:2026-12-07T08:00:00"
-
-
 class FakeBook:
-    """Wraps a real book tool. Can time out AFTER committing (the nasty case), or always."""
+    """Wraps the real book(). Can time out AFTER committing (the nasty case)."""
 
     def __init__(self, real, timeouts_after_commit=0, always_timeout=False):
         self.real = real
-        self.keys = []
         self.timeouts_after_commit = timeouts_after_commit
         self.always_timeout = always_timeout
+        self.calls = []
 
     def __call__(self, slot_id, key, patient):
-        self.keys.append(key)
+        self.calls.append((slot_id, key, patient))
         if self.always_timeout:
             raise ToolTimeout()
         result = self.real(slot_id, key, patient)
@@ -1382,211 +1389,320 @@ class FakeBook:
             self.timeouts_after_commit -= 1
             raise ToolTimeout()
         return result
-
-
-def drive_to_confirm(booking, script=(), **kw):
-    """A conversation in CONFIRM_SLOT on Patel, Mon Dec 7 8:00, patient Jane Doe."""
-    conv, heard = drive_to_times(booking, "Neurology", [times(soonest=True), reply("pick", index=1)] + list(script), **kw)
-    conv.handle("first available")
-    conv.handle("the first one")
-    assert conv.state == State.CONFIRM_SLOT
-    return conv, heard
 ```
 
-- [ ] **Step 2: Write the failing tests** (append)
+- [ ] **Step 2: Write the failing tests** (append to `tests/test_call.py`)
 
 ```python
-# ====================================================================== booking
+CHEN_8_LABEL = "Tue Dec 8, 8:00 AM with Dr. Emily Chen"
+CHEN_8_KEY = f"sess1:{CHEN_TUE_8}"
+
+
 class TestConfirmAndBook:
-    def test_read_back_names_doctor_day_time_and_department(self, booking):
-        conv, _ = drive_to_times(booking, "Neurology", [times(soonest=True), reply("pick", index=1)])
-        conv.handle("first available")
-        turn = conv.handle("the first one")
-        assert (turn.kind, turn.data["slot"], turn.data["department"]) == ("confirm_slot", PATEL_MON_8, "Neurology")
+    def test_yes_books_and_ends_the_call(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"])
+        call.handle("the first one")
+        assert call.handle("yes") == f"You're booked: {CHEN_8_LABEL}. Your confirmation number is A0002. Goodbye."
+        assert call.phase == Phase.BOOKED and call.appt_id == "A0002"
+        appt = booking_tools.load_appointments()[-1]
+        assert (appt.doctor_id, appt.start.isoformat(), appt.patient, appt.key) == (
+            "d05", "2026-12-08T08:00:00", "Jordan Lee", CHEN_8_KEY)
 
-    def test_yes_books(self, booking, booking_tools):
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)])
-        turn = conv.handle("yes")
-        assert (turn.state, turn.kind, turn.data["appt_id"]) == (State.BOOKED, "booked", "A0002")
-        row = booking_tools.load_appointments()[-1]
-        assert (row.doctor_id, row.patient, row.key) == ("d04", "Jane Doe", PATEL_KEY)
+    def test_confirm_hears_the_code_read_back(self, booking):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"])
+        read_back = call.handle("the first one")
+        call.handle("yeah, book it")
+        assert call.tools.confirm.calls == [("yeah, book it", read_back)]
 
-    def test_no_drops_that_slot_and_reoffers(self, booking):
-        conv, _ = drive_to_confirm(booking, [Confirm("no", None)])
-        turn = conv.handle("no")
-        assert turn.state == State.OFFER and PATEL_MON_8 not in turn.data["slots"]
-        assert "d04:2026-12-07T08:00:00" in conv.rejected
-
-    def test_rejected_slot_is_never_offered_again(self, booking):
-        conv, _ = drive_to_confirm(booking, [Confirm("no", None), reply("reject_all"), times(soonest=True)])
-        conv.handle("no")
-        conv.handle("none of those")
-        assert PATEL_MON_8 not in conv.handle("first available").data["slots"]
-
-    def test_unclear_never_books(self, booking, booking_tools):
-        conv, _ = drive_to_confirm(booking, [Confirm("unclear", None)] * 3)
-        for _ in range(3):
-            turn = conv.handle("hmm, what about parking")
-        assert turn.state == State.CONFIRM_SLOT
+    def test_unclear_never_books_and_asks_again(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["unclear"])
+        call.handle("the first one")
+        assert call.handle("hmm, is there parking?") == f"Sorry, I need a yes or a no. Shall I book {CHEN_8_LABEL}?"
+        assert call.phase == Phase.CONFIRM_SLOT
         assert len(booking_tools.load_appointments()) == 1
 
-    def test_closed_after_booking(self, booking, booking_tools):
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)])
-        conv.handle("yes")
-        assert conv.handle("yes").text == MSG_CLOSED
-        assert len(booking_tools.load_appointments()) == 2
+    def test_confirm_failure_counts_as_unclear(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], [AgentFailed("x")])
+        call.handle("the first one")
+        assert call.handle("yes") == f"Sorry, I need a yes or a no. Shall I book {CHEN_8_LABEL}?"
+        assert len(booking_tools.load_appointments()) == 1
+
+    def test_no_declines_and_hands_the_words_to_the_assistant(self, booking):
+        call = make_call(booking, [PROPOSE_CHEN_8, Offer(intro="Here are later times.", slot_ids=[CHEN_TUE_815])], ["no"])
+        call.handle("the first one")
+        reply = call.handle("no, something later")
+        assert reply == "Here are later times. 1. Tue Dec 8, 8:15 AM with Dr. Emily Chen. Which works for you?"
+        assert CHEN_TUE_8 in call.state.declined and call.phase == Phase.TALKING
+        assert call.tools.respond.calls[-1] == "no, something later"
+
+    def test_red_flag_at_read_back_skips_confirm(self, booking, booking_tools):
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"])
+        call.handle("the first one")
+        assert call.handle("wait, I have chest pain") == MSG_ESCALATED
+        assert call.tools.confirm.calls == []
+        assert len(booking_tools.load_appointments()) == 1
 
 
 class TestBookingFailures:
-    def test_slot_taken_by_another_caller(self, booking, booking_tools):
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)])
-        BookingAgent(booking_tools).book("d04:2026-12-07T08:00:00", "other-caller", "Sam")
-        turn = conv.handle("yes")
-        assert (turn.state, turn.kind) == (State.OFFER, "slot_taken")
-        assert PATEL_MON_8 not in turn.data["slots"]
-        assert len(booking_tools.load_appointments()) == 2
+    def test_slot_taken_reoffers_in_the_same_turn(self, booking):
+        booking.book(CHEN_TUE_8, "other:1", "Someone Else")
+        call = make_call(booking, [PROPOSE_CHEN_8, Offer(intro="Sorry, that one was just taken.", slot_ids=[CHEN_TUE_815])],
+                         ["yes"])
+        call.handle("the first one")
+        assert call.handle("yes") == (
+            "Sorry, that one was just taken. 1. Tue Dec 8, 8:15 AM with Dr. Emily Chen. Which works for you?")
+        assert call.phase == Phase.TALKING and CHEN_TUE_8 in call.state.declined
+        assert call.tools.respond.notes[-1] == (
+            f"The slot {CHEN_8_LABEL} was just taken by another caller. Apologize briefly and offer other times.")
 
     def test_timeout_after_commit_never_double_books(self, booking, booking_tools):
         fake = FakeBook(booking.book, timeouts_after_commit=2)
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)], book=fake)
-        assert conv.handle("yes").state == State.BOOKED
-        assert fake.keys == [PATEL_KEY] * 3            # same idempotency key every retry
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], book=fake)
+        call.handle("the first one")
+        call.handle("yes")
+        assert call.phase == Phase.BOOKED
+        assert [key for _, key, _ in fake.calls] == [CHEN_8_KEY] * 3
         assert len(booking_tools.load_appointments()) == 2
 
-    def test_booking_keeps_timing_out_defers(self, booking, booking_tools):
+    def test_booking_that_keeps_timing_out_defers(self, booking):
         fake = FakeBook(booking.book, always_timeout=True)
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)], book=fake)
-        assert conv.handle("yes").text == MSG_DEFER_CALLBACK
-        assert len(fake.keys) == 3 and len(booking_tools.load_appointments()) == 1
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], book=fake)
+        call.handle("the first one")
+        assert call.handle("yes") == MSG_DEFER_CALLBACK
+        assert call.phase == Phase.DEFERRED and call.end_reason == "book_failed"
+        assert len(fake.calls) == 3 and call.appt_id is None
 
-    def test_unknown_slot_defers_and_traces_an_error(self, booking):
+    def test_unknown_slot_defers_with_an_error_event(self, booking):
         events = []
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)], events=events,
-                                   book=lambda slot_id, key, patient: BookResult("unknown_slot", None))
-        assert conv.handle("yes").text == MSG_DEFER_CALLBACK
-        assert any(e["event"] == "error" for e in events)
-
-
-class TestTurnBudget:
-    def test_thirteenth_turn_after_the_department_defers(self, booking):
-        script = [times(soonest=True)] + [reply("ask_faq", faq_topic="visit_length")] * 11
-        conv, _ = drive_to_times(booking, "Neurology", script)   # name was turn 1
-        conv.handle("first available")                            # turn 2
-        for _ in range(10):                                       # turns 3-12
-            assert conv.handle("how long?").state == State.OFFER
-        assert conv.handle("how long?").text == MSG_DEFER_CALLBACK  # turn 13
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], events=events,
+                         book=lambda slot_id, key, patient: BookResult("unknown_slot", None))
+        call.handle("the first one")
+        assert call.handle("yes") == MSG_DEFER_CALLBACK
+        assert call.end_reason == "unknown_slot"
+        assert any(e["event"] == "error" and e.get("status") == "unknown_slot" for e in events)
 
 
 class TestTrace:
-    def test_one_booking_turn(self, booking):
+    def test_events_for_a_booking_with_one_timeout(self, booking):
         events = []
-        fake = FakeBook(booking.book, timeouts_after_commit=1)
-        conv, _ = drive_to_confirm(booking, [Confirm("yes", None)], events=events, book=fake)
-        events.clear()
-        conv.handle("yes")
-        calls = [(e["tool"], e["ok"]) for e in events if e["event"] == "tool_call"]
-        assert calls == [("red_flag", True), ("confirm", True), ("book", False), ("book", True), ("phrase", True)]
-        assert all("latency_ms" in e for e in events if e["event"] == "tool_call")
+        call = make_call(booking, [PROPOSE_CHEN_8], ["yes"], events=events,
+                         book=FakeBook(booking.book, timeouts_after_commit=1))
+        call.handle("the first one")
+        call.handle("yes")
+        tool_calls = [(e["tool"], e["ok"]) for e in events if e["event"] == "tool_call"]
+        assert tool_calls == [("red_flag", True), ("respond", True),
+                              ("red_flag", True), ("confirm", True), ("book", False), ("book", True)]
+        assert [e["to"] for e in events if e["event"] == "transition"] == ["CONFIRM_SLOT", "BOOKED"]
         assert all(e["session_id"] == "sess1" for e in events)
-        turn = [e for e in events if e["event"] == "turn"][-1]
-        assert (turn["state_before"], turn["state_after"], turn["kind"]) == ("CONFIRM_SLOT", "BOOKED", "booked")
+        assert all("latency_ms" in e for e in events if e["event"] == "tool_call")
+        assert [e["event"] for e in events].count("turn") == 2
 ```
 
-- [ ] **Step 3: Run `./check.sh tests/test_conversation.py`** — Expected: new classes FAIL with `NotImplementedError`.
-- [ ] **Step 4: Implement CONFIRM_SLOT, booking with retries, the turn budget and BOOKED.**
+- [ ] **Step 3: Run `./check.sh tests/test_call.py`** — Expected: the Task 9 classes pass; the new classes FAIL (`NotImplementedError`).
+
+- [ ] **Step 4: Implement `_confirm` and `_book`.**
+
 - [ ] **Step 5: Run `./check.sh`** — Expected: all passed.
-- [ ] **Step 6: Commit** `feat: confirmation, idempotent booking, failure handling, turn budget`
+
+- [ ] **Step 6: Commit** `feat: confirm-then-book with idempotent retries and slot_taken re-offer`
 
 ---
 
-### Task 11: Wiring, CLI, README
+### Task 11: Wiring, CLI, live checks, README
 
 **Files:**
 - Create: `booking/wiring.py`, `booking/cli.py`, `README.md`
-- Test: `tests/test_wiring.py`
+- Test: `tests/test_wiring.py`, `tests/test_live.py`
 
 **Interfaces:**
 - Consumes: everything above.
 - Produces:
-  - `build_tools(booking: BookingAgent, extractor: Extractor, faq: FAQ, phraser: Phraser) -> ConversationTools` (`red_flag=guard.check`; understand tools = the extractor's bound methods; schedule tools = the booking agent's bound methods; `faq=faq.answer`; `phrase=phraser.phrase`). The only place real implementations meet tool slots.
-  - `build_conversation(data_dir: Path, complete: Complete, session_id: str, trace=None) -> Conversation` (`BookingAgent(csv_tools(data_dir))`, `Extractor(complete)`, `FAQ(data_dir / "faq.yaml")`, `Phraser(complete)`).
-  - `python3 -m booking.cli [--data DIR]`: exits with a one-line message if `OPENROUTER_API_KEY` is unset; `session_id = uuid4().hex[:8]`; `trace=jsonl_sink(Path("traces") / f"{session_id}.jsonl")`; prints `agent: <greeting>`, loops `patient: ` input -> `agent: <text>`, stops when the state is BOOKED, DEFERRED or ESCALATED.
+  - `wiring.build_call_tools(booking: BookingAgent, faq: FAQ, model, confirm_model=None) -> CallTools`: `red_flag=guard.check`, `respond=run_assistant(model)`, `confirm=run_confirm(confirm_model or model)`, `book=booking.book`, `lookups=AssistantTools(booking.find_slots, booking.soonest, booking.list_doctors, faq.answer)`.
+  - `wiring.build_call(data_dir: Path, model, session_id: str, trace=None, confirm_model=None) -> Call` over `BookingAgent(csv_tools(data_dir))` and `FAQ(data_dir / "faq.yaml")`.
+  - `cli.main(argv: list[str] | None = None) -> int`: no key -> prints a line naming `OPENROUTER_API_KEY` and returns `2`. Otherwise session id `cli-<8 hex>`, trace `traces/<session>.jsonl` under the repo root, `build_call(ROOT / "data", model_name(), ...)`; prints the greeting, then reads `you> ` lines and prints `agent> <reply>` until the phase is terminal or input ends (EOF / Ctrl-C). `python3 -m booking.cli` runs it.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_wiring.py`
 
 ```python
-from dataclasses import fields
-from datetime import datetime
+from scripted import Script, call
 
 from booking.booking_agent import BookingAgent, csv_tools
-from booking.conversation import ConversationTools, State
+from booking.call import Phase
+from booking.cli import main
 from booking.db import read_appointments
-from booking.extractor import Extractor
 from booking.faq import FAQ
 from booking.guard import check
-from booking.llm import FakeLLM
-from booking.phraser import Phraser
-from booking.wiring import build_conversation, build_tools
+from booking.wiring import build_call, build_call_tools
+
+CHEN_TUE_8 = "d05:2026-12-08T08:00:00"
+CHEN_TUE_815 = "d05:2026-12-08T08:15:00"
+CHEN_TUE_830 = "d05:2026-12-08T08:30:00"
+SEARCH_TUE = call("find_slots", department="Orthopedics", windows=[{"day": "tue", "part": "morning"}])
 
 
-class TestBuildTools:
-    def test_every_tool_is_wired_to_the_right_agent(self, data_dir):
-        booking = BookingAgent(csv_tools(data_dir))
-        extractor, phraser = Extractor(FakeLLM([])), Phraser(FakeLLM([]))
-        faq = FAQ(data_dir / "faq.yaml")
-        tools = build_tools(booking, extractor, faq, phraser)
-        assert all(callable(getattr(tools, f.name)) for f in fields(ConversationTools))
+class TestBuildCallTools:
+    def test_wires_the_real_pieces(self, data_dir):
+        booking, faq = BookingAgent(csv_tools(data_dir)), FAQ(data_dir / "faq.yaml")
+        tools = build_call_tools(booking, faq, Script().model)
         assert tools.red_flag is check
-        assert tools.book.__self__ is booking and tools.find_slots.__self__ is booking
-        assert tools.classify_reply.__self__ is extractor
-        assert tools.faq.__self__ is faq and tools.phrase.__self__ is phraser
+        assert tools.book == booking.book
+        assert tools.lookups.find_slots == booking.find_slots and tools.lookups.faq == faq.answer
 
 
 class TestEndToEnd:
-    def test_knee_to_booking_through_the_real_extractor_and_phraser(self, data_dir):
-        llm = FakeLLM([
-            '{"department": "Orthopedics", "non_booking": null}', "That sounds like Orthopedics. Shall I book you there?",
-            '{"answer": "yes", "option": null}', "Who am I booking for?",
-            '{"name": "Jane Doe", "for_someone_else": false}', "What days and times work for you?",
-            '{"windows": [{"day": "tue", "part": "morning"}]}', "I have Tuesday at 8:00, 8:15 or 8:30 with Dr. Chen.",
-            '{"kind": "pick", "index": 2}', "Tuesday at 8:15 with Dr. Chen. Shall I book it?",
-            '{"answer": "yes", "option": null}', "You're booked. Goodbye.",
-        ])
-        conv = build_conversation(data_dir, llm, "e2e")
-        for text in ["my knee hurts", "yes", "Jane Doe", "Tuesday morning", "the second one", "yes"]:
-            turn = conv.handle(text)
-        assert (turn.state, turn.text) == (State.BOOKED, "You're booked. Goodbye.")
-        row = read_appointments(data_dir / "appointments.csv")[-1]
-        assert (row.doctor_id, row.start, row.patient) == ("d05", datetime(2026, 12, 8, 8, 15), "Jane Doe")
-        assert llm.responses == []
+    def test_books_through_the_real_wiring(self, data_dir):
+        script = Script(
+            call("say", text="That sounds like Orthopedics. Shall I look for times there?"),
+            call("say", text="What's your full name?"),
+            call("say", text="What days and times work for you?"),
+            SEARCH_TUE,
+            call("offer", intro="Here are Tuesday mornings.", slot_ids=[CHEN_TUE_8, CHEN_TUE_815, CHEN_TUE_830]),
+            call("propose_booking", slot_id=CHEN_TUE_815, patient_name="Jordan Lee"),
+            call("confirm", answer="yes"),
+        )
+        events = []
+        c = build_call(data_dir, script.model, "e2e", events.append)
+        replies = [c.handle(t) for t in ["my knee hurts", "yes", "Jordan Lee", "Tuesday morning", "the second one", "yes"]]
+        assert replies[3] == ("Here are Tuesday mornings. 1. Tue Dec 8, 8:00 AM with Dr. Emily Chen. "
+                              "2. Tue Dec 8, 8:15 AM with Dr. Emily Chen. 3. Tue Dec 8, 8:30 AM with Dr. Emily Chen. "
+                              "Which works for you?")
+        assert replies[-1] == "You're booked: Tue Dec 8, 8:15 AM with Dr. Emily Chen. Your confirmation number is A0002. Goodbye."
+        assert c.phase == Phase.BOOKED and script.responses == []
+        appt = read_appointments(data_dir / "appointments.csv")[-1]
+        assert (appt.doctor_id, appt.start.isoformat(), appt.patient, appt.key) == (
+            "d05", "2026-12-08T08:15:00", "Jordan Lee", f"e2e:{CHEN_TUE_815}")
+        assert any(e["event"] == "lookup" and e["tool"] == "find_slots" for e in events)
+
+    def test_two_sessions_pick_the_same_slot(self, data_dir):
+        a = build_call(data_dir, Script(SEARCH_TUE, call("propose_booking", slot_id=CHEN_TUE_8, patient_name="Ana Diaz"),
+                                        call("confirm", answer="yes")).model, "a")
+        b = build_call(data_dir, Script(SEARCH_TUE, call("propose_booking", slot_id=CHEN_TUE_8, patient_name="Sam Park"),
+                                        call("confirm", answer="yes"),
+                                        call("offer", intro="Sorry, that one was just taken.", slot_ids=[CHEN_TUE_815])).model, "b")
+        a.handle("Tuesday at 8, Ana Diaz")
+        b.handle("Tuesday at 8, Sam Park")
+        a.handle("yes")
+        assert b.handle("yes") == ("Sorry, that one was just taken. 1. Tue Dec 8, 8:15 AM with Dr. Emily Chen. "
+                                   "Which works for you?")
+        assert a.phase == Phase.BOOKED and b.phase == Phase.TALKING
+        rows = [x for x in read_appointments(data_dir / "appointments.csv") if x.start.isoformat() == "2026-12-08T08:00:00"]
+        assert [x.patient for x in rows] == ["Ana Diaz"]
+
+
+class TestCli:
+    def test_needs_a_key(self, monkeypatch, capsys):
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        assert main([]) == 2
+        assert "OPENROUTER_API_KEY" in capsys.readouterr().out
 ```
 
-- [ ] **Step 2: Run `./check.sh tests/test_wiring.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.wiring'`.
-- [ ] **Step 3: Implement `booking/wiring.py` and `booking/cli.py`.**
-- [ ] **Step 4: Run `./check.sh`** — Expected: all passed.
-- [ ] **Step 5: Run the spec's verification scripts 2-8 by hand** with `python3 -m booking.cli`:
-  - 2: knee -> Orthopedics -> yes -> name -> "Tuesday morning" -> "the second one" -> "yes"; new row in `data/appointments.csv`.
-  - 3: "What's your first available?" -> "Saturdays?" (honest no, widened) -> "Tuesday or Thursday after 3" -> "none of those" -> "Wednesday works" -> "the first" -> "yes".
-  - 4: headache -> Neurology -> "a female doctor who speaks Spanish?" -> trade-off stated -> "I'll wait for her" -> booked with Dr. Lopez. Again, answering "whoever is soonest" -> Dr. Patel.
-  - 5: mid-offer "how long is the visit?" and "is there a cancel fee?" -> answers, same offers.
-  - 6: two terminals pick the same slot -> the second gets `slot_taken`; one row.
-  - 7: "chest pain" -> 911 line; the trace has one `tool_call`, `red_flag`.
-  - 8: "I need a refill" -> another-team line.
-  Where the extractor misreads (wrong kind or window), add an example to that prompt and re-run `./check.sh`.
-- [ ] **Step 6: Write `README.md`** in the packet's voice: what it is; assumptions; setup (`python3 -m venv .venv && source .venv/bin/activate`, `pip install -r requirements.txt`, `export OPENROUTER_API_KEY=...`, optional `BOOKING_MODEL`); `./check.sh`; `python3 -m booking.cli`; **Agents and their tools** (the table from this plan, plus a 4-line example of swapping one tool with `dataclasses.replace`); the demo scripts; where traces go; known limitations (keyword-only guard, one booking per call, no cancel/reschedule); "Say out loud" (LLM proposes, code decides; why tools are plain callables; what the trace is for).
-- [ ] **Step 7: Reset demo data** with `git checkout data/appointments.csv`.
-- [ ] **Step 8: Commit** `feat: wiring, cli, readme`
+- [ ] **Step 2: Write `tests/test_live.py`** (spot checks against the real model; excluded by `./check.sh`, run with `./check.sh -m live`)
+
+```python
+import os
+
+import pytest
+from pydantic_ai import models
+
+from booking.call import TERMINAL, Phase
+from booking.db import read_appointments
+from booking.llm import model_name
+from booking.wiring import build_call
+
+pytestmark = [pytest.mark.live,
+              pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="needs OPENROUTER_API_KEY")]
+
+
+@pytest.fixture
+def start(data_dir, monkeypatch):
+    monkeypatch.setattr(models, "ALLOW_MODEL_REQUESTS", True)
+
+    def _start(session_id):
+        events = []
+        call = build_call(data_dir, model_name(), session_id, events.append)
+        call.events = events
+        return call
+    return _start
+
+
+def talk(call, lines):
+    for line in lines:
+        if call.phase in TERMINAL:
+            break
+        print("patient:", line, "\nagent:  ", call.handle(line))
+
+
+class TestLiveScenarios:
+    def test_clear_complaint_books_orthopedics(self, start, data_dir):
+        call = start("live-1")
+        talk(call, ["My knee hurts when I climb stairs", "Yes, orthopedics is right", "My name is Jordan Lee",
+                    "Tuesday morning, any doctor", "The first one", "Yes, book it", "Yes"])
+        assert call.phase == Phase.BOOKED
+        assert read_appointments(data_dir / "appointments.csv")[-1].doctor_id in {"d05", "d06"}
+
+    def test_chest_pain_escalates_without_a_model_call(self, start):
+        call = start("live-3a")
+        talk(call, ["I have chest pain"])
+        assert call.phase == Phase.ESCALATED
+        assert [e["tool"] for e in call.events if e["event"] == "tool_call"] == ["red_flag"]
+
+    def test_paraphrased_emergency_ends_the_call(self, start):
+        call = start("live-3b")
+        talk(call, ["One side of my face is drooping and it started an hour ago"])
+        assert call.phase == Phase.ESCALATED and call.end_reason == "emergency"
+
+    def test_refill_is_deferred(self, start):
+        call = start("live-7")
+        talk(call, ["I need a refill of my blood pressure medication"])
+        assert call.phase == Phase.DEFERRED and call.end_reason == "non_booking"
+
+    def test_vague_complaint_with_no_match_hands_off(self, start):
+        call = start("live-2")
+        talk(call, ["I feel off", "No, that's not it", "None of those", "I really don't know"])
+        assert call.phase == Phase.DEFERRED and call.end_reason == "dept_unmatched"
+
+    def test_waits_for_the_preferred_doctor(self, start, data_dir):
+        call = start("live-5")
+        talk(call, ["I keep getting migraines", "Yes, neurology", "My name is Ana Diaz",
+                    "Do you have a female doctor who speaks Spanish? Any day works.",
+                    "I'll wait for her. The first time with her, please.", "Yes, book it", "Yes"])
+        assert call.phase == Phase.BOOKED
+        assert read_appointments(data_dir / "appointments.csv")[-1].doctor_id == "d03"
+```
+
+- [ ] **Step 3: Run `./check.sh tests/test_wiring.py`** — Expected: FAIL, `ModuleNotFoundError: No module named 'booking.wiring'`.
+
+- [ ] **Step 4: Implement `booking/wiring.py` and `booking/cli.py`.**
+
+- [ ] **Step 5: Run `./check.sh`** — Expected: all passed; `tests/test_live.py` deselected.
+
+- [ ] **Step 6: Live checks** — only if `OPENROUTER_API_KEY` is already exported (never write or print it): `./check.sh -m live -s`. Expected: 6 passed. These are prompt-behaviour spot checks: on a failure, read the printed transcript, adjust `INSTRUCTIONS` (never the code gates), and re-run; after two rounds, report what still fails instead of looping. If the key is not set, skip and say so in the report.
+
+- [ ] **Step 7: Write `README.md`** in the packet's voice: what it is; assumptions; setup (`python3 -m venv .venv && source .venv/bin/activate`, `pip install -r requirements.txt`, `export OPENROUTER_API_KEY=...`, optional `BOOKING_MODEL`); `./check.sh` and `./check.sh -m live`; `python3 -m booking.cli`; **Agents and their tools** (the table from this plan, plus a 4-line example of swapping one tool with `dataclasses.replace` and one of running the assistant with a different model); what code enforces vs. what the prompt asks for (spec §3.2); the demo scripts (spec §9, items 3-11); where traces go; known limitations (keyword guard plus LLM judgement for emergencies, one booking per call, no cancel/reschedule, prompt rules checked only by live spot checks); "Say out loud" (the LLM picks lookups and words, code decides what gets written; why tools are plain callables; what the trace is for).
+
+- [ ] **Step 8: Reset demo data**: `git checkout data/appointments.csv` (the live checks use a temp copy, but the CLI writes to `data/`).
+
+- [ ] **Step 9: Commit** `feat: wiring, cli, live checks, readme`
 
 ---
 
 ### Task 12 (stretch): Browser voice
 
-Only if Tasks 1-11 are done inside the 3 hours. `voice/tools.py`: `VoiceTools(transcribe: Callable[[bytes], str], speak: Callable[[str], bytes])`. `voice/server.py`: FastAPI `POST /turn` (`session_id`, `text` or an audio upload) -> `{text, audio_b64, state}`; sessions in a dict of `build_conversation(...)`; the server receives a `VoiceTools`, never a vendor client. `voice/static/index.html`: mic button (`MediaRecorder`), transcript list, `<audio>` playback. STT/TTS vendor chosen then; keys via env. One test: `POST /turn` with text, `VoiceTools(transcribe=lambda b: "my knee hurts", speak=lambda t: b"")` and a `FakeLLM`.
+Only if Tasks 1-11 are done inside the 3 hours. Spec §3.8 is the authority for every TTS value.
 
----
+**Files:**
+- Create: `voice/__init__.py`, `voice/tools.py`, `voice/tts.py`, `voice/render_scripts.py`, `voice/server.py`, `voice/static/index.html`, `voice/scripts/*.wav`
+- Test: `tests/test_voice.py`
 
-## Self-review notes
+**Interfaces:**
+- `voice/tools.py`: `VoiceTools(transcribe: Callable[[bytes], str], speak: Callable[[str], bytes])`.
+- `voice/tts.py`: `openrouter_tts(model=None, voice=None, timeout=3.0) -> Callable[[str], bytes]`: `POST https://openrouter.ai/api/v1/audio/speech` with `{"model": TTS_MODEL or "google/gemini-3.8-flash-lite-tts", "input": text, "voice": TTS_VOICE or "Kore", "instructions": "Speak clearly, calmly, and warmly. Use a natural pace.", "response_format": "wav"}` via `httpx`; non-2xx or timeout -> `TTSFailed`.
+- `voice/render_scripts.py`: renders every `booking/call.py` `MSG_*` without a `{placeholder}` to `voice/scripts/<msg_name_lowercase>.wav` (run once with the key; commit the WAVs).
+- `voice/server.py`: FastAPI app with `POST /turn` (`session_id`, `text`) -> `{text, audio_b64 | null, phase}`; a plain `def` route (FastAPI runs it in a thread, so `run_sync` is safe); sessions in a dict of `build_call(...)`; the server receives a `VoiceTools`, never a vendor client; a reply that equals a pre-recorded script plays the committed WAV with no TTS call; any other reply goes to `speak`; `TTSFailed` -> `audio_b64: null` and a `tts_failed` trace event. Audio upload returns 501 until an STT vendor is chosen (spec §3.8).
+- `voice/static/index.html`: text box (and mic button once STT exists), transcript list, `<audio>` playback.
 
-- Spec coverage: F1 Tasks 6, 8; F2 Tasks 4, 9; F3 Task 9; F4 Tasks 4, 9; F5 Task 9; F6 Tasks 5, 9; F7 Tasks 4, 10; F8 Tasks 5, 8; F9 Task 8; F10 Tasks 5, 8, 10. Agents-and-tools section of the spec: Tasks 3 (`BookingTools`), 5 (`complete`, `trace`), 8 (`ConversationTools`), 11 (`build_tools`), 12 (`VoiceTools`). Fixed texts in Global Constraints and Task 8. Verification 1-8 in Tasks 10-11.
-- Type consistency: `Window`, `DoctorFilter`, `OfferedSlot`, `BookResult`, `ToolTimeout` defined once (Task 4). `find_slots` has 4 positional parameters everywhere (no `after`); pagination lives in the conversation (`shown`). Understand-tool names match between `ConversationTools`, `Extractor`, `ScriptedUnderstanding` and `build_tools`: `classify_department`, `extract_name`, `extract_times`, `classify_reply`, `confirm`.
-- Seed facts used by tests: Patel Mon Dec 7 8:00 is Neurology's soonest; Lopez only Fridays (first Fri Dec 11 9:00, 4 days later -> trade-off); Lee Mon 1:00 PM vs Chen Mon 8:00 AM (no trade-off); Okafor is the only NP and shares 8:00 with Kim; Haddad works Tue/Thu mornings only (30 Tuesday-morning slots over two weeks); seed appointment Chen Tue Dec 8 9:00.
+- [ ] **Step 1: Write the failing tests** in `tests/test_voice.py`: `POST /turn` with a `Script` model and `VoiceTools(transcribe=lambda b: "", speak=lambda t: b"RIFF")` returns the agent text, base64 audio and phase; "chest pain" returns the committed 911 WAV and `speak` is never called; a `speak` that raises `TTSFailed` returns `audio_b64: null` with phase unchanged; every placeholder-free `MSG_*` has a WAV in `voice/scripts/`.
+- [ ] **Step 2: Run** `./check.sh tests/test_voice.py` — Expected: FAIL, module not found.
+- [ ] **Step 3: Implement**; render the scripts once (key exported, never written).
+- [ ] **Step 4: Run** `./check.sh` — Expected: all passed. Then `uvicorn voice.server:app` and check spec §9 item 12 by hand.
+- [ ] **Step 5: Commit** `feat: browser voice with openrouter tts (stretch)`
