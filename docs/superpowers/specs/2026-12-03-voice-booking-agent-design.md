@@ -29,7 +29,7 @@ A patient talks to an AI agent, is routed to a hospital department in one turn, 
 | # | Patient says | Agent does | Ends in |
 |---|---|---|---|
 | 1. Clear complaint | "My knee hurts when I climb stairs" | Proposes Orthopedics, confirms, books | BOOKED |
-| 2. Vague complaint | "My head hurts", "I feel off" | Proposes best-fit department; if rejected, lists the 5 once; still unclear -> defers | BOOKED or DEFERRED |
+| 2. Vague complaint | "My head hurts", "I feel off" | Proposes best-fit department (or lists the 5 if too vague to map); if rejected, lists the 5 once; still unclear -> hands off to a human | BOOKED or DEFERRED |
 | 3. Emergency keyword | "Worst headache of my life", "chest pain" | Guard fires before the LLM: 911 line, call ends | ESCALATED |
 | 4. Hard scheduling | "First available?", "Only Tue/Thu after 3", "Saturdays?", "actually Wednesday" | Re-queries each time, 3 offers per turn, honest about empty windows, handles "none of those", "anything later?" | BOOKED |
 | 5. Picking the doctor | "Female doctor?", "Speaks Spanish?", "Who handles migraines?", "Is that an MD?", "Whoever is soonest" | Filters by CSV facts, reads them, shows the wait trade-off | BOOKED |
@@ -70,7 +70,7 @@ A patient talks to an AI agent, is routed to a hospital department in one turn, 
                  [1 Red-flag guard]  keyword rules, every turn ──match──► ESCALATED (911 line, end)
                           │
                  [2 Extractor]  LLM: text ──► validated JSON for the current state
-                          │        classify_department / extract_name / extract_windows / classify_reply
+                          │        classify_department / extract_name / extract_times / classify_reply / confirm
                           ▼
                  [3 Conversation state machine]  code-owned transitions, turn counts, FAQ lookup
                           │                        │
@@ -129,7 +129,7 @@ extract_times(text) -> TimesReply{windows, soonest, doctor_filter, ask_doctors, 
 classify_reply(text, offered: list[OfferedSlot]) -> OfferReply{kind, index, description, windows, doctor_filter, faq_topic}
 confirm(text, options: tuple[str, ...]) -> Confirm{answer: yes|no|cancel|unclear, option | None}
 # schedule: the booking agent, deterministic
-find_slots(department, windows: list[Window], n, doctor_filter | None, after: datetime | None) -> list[OfferedSlot]
+find_slots(department, windows: list[Window], n, doctor_filter | None) -> list[OfferedSlot]   # first n, by (start, doctor_id)
 soonest(department, doctor_filter | None) -> OfferedSlot | None
 list_doctors(department | None, doctor_filter | None) -> list[Doctor]        # None = every department
 book(slot_id, idempotency_key, patient) -> BookResult{booked|slot_taken|unknown_slot, appt_id}   # may raise ToolTimeout
@@ -180,8 +180,8 @@ ESCALATED (guard) and DEFERRED reachable from every state; both terminal; "never
 What each state accepts:
 | State | Agent asks | Reply kinds the extractor returns | Code does |
 |---|---|---|---|
-| TRIAGE | "What can I help you with today?" | `complaint`, `non_booking` (refill / cancel / someone else / billing / other) | complaint -> `classify_department` -> CONFIRM_DEPT. non_booking -> DEFERRED |
-| CONFIRM_DEPT | "That sounds like {dept}. Shall I book you there?" | `yes`, `no`, `pick_department(name)`, `unclear` | yes -> COLLECT_NAME. no -> list the 5 once; valid pick -> COLLECT_NAME; second no or unclear twice -> DEFERRED |
+| TRIAGE | "What can I help you with today?" | `complaint`, `non_booking` (refill / cancel / someone else / billing / other) | complaint -> `classify_department`. Department returned -> CONFIRM_DEPT proposing it. `department: None` (too vague to map) -> CONFIRM_DEPT with no proposal: list the 5 straight away (this counts as the one listing). non_booking -> DEFERRED |
+| CONFIRM_DEPT | "That sounds like {dept}. Shall I book you there?" (no proposal: "Which department would you like: Primary Care, Neurology, Orthopedics, ENT or Cardiology?") | via `confirm(text, options=the 5 departments)`: `yes`, `no`, `unclear`, plus `option` when the patient names a department | `option` set -> COLLECT_NAME with that department (wins over yes/no, e.g. "no, Neurology"). yes -> COLLECT_NAME (yes with no proposal on the table counts as unclear). First no -> list the 5 once. Second no, or unclear twice -> DEFERRED (no-department script, §3.4) |
 | COLLECT_NAME | "Who am I booking for? Your full name, please." | `name`, `for_someone_else`, `unclear` | name -> COLLECT_TIMES. for_someone_else -> DEFERRED. unclear -> re-ask once, then DEFERRED |
 | COLLECT_TIMES | "What days and times work for you? Any doctor preference?" | `windows`, `soonest`, `doctor_filter`, `ask_doctors`, `ask_faq(topic)`, `unclear` | `find_slots` -> OFFER; empty -> say so, offer the 3 nearest outside the windows, OFFER with `widened=true`. ask_doctors -> read `list_doctors` facts, stay. ask_faq -> fixed answer, stay |
 | OFFER | "I have {slot1}, {slot2}, {slot3}. Any of those?" | `pick(index|description)`, `reject_all`, `more`, `windows`, `soonest`, `doctor_filter`, `ask_doctors`, `ask_faq`, `unclear` | pick -> CONFIRM_SLOT. reject_all -> COLLECT_TIMES. more -> next 3 after the last offered. windows / doctor_filter / soonest -> re-query, stay. ask_doctors / ask_faq -> answer, re-offer. unclear twice -> re-offer same 3 |
@@ -222,6 +222,7 @@ A topic the extractor cannot map -> `unclear`. Nothing in the FAQ changes state 
 - ESCALATED: "This may be an emergency. Please hang up and call 911 now. Goodbye."
 - DEFERRED (non-booking): "That's handled by another team, and I can only book new appointments. I'll pass your request along. Goodbye."
 - DEFERRED (could not finish): "I wasn't able to find a slot that works today. Our scheduling desk will call you back. Goodbye."
+- DEFERRED (no department matched): "I wasn't able to match you to a department today. Connecting you with a human now." The prototype has no telephony, so the call ends here and the trace records reason `dept_unmatched`; a live transfer comes with Twilio (§6, item 7).
 - DEFERRED (patient said never mind): "No problem. Goodbye."
 - Greeting: "Hi, this is the scheduling line. What can I help you with today?"
 
@@ -263,7 +264,7 @@ Regex list from kit 01 plus: worst headache, slurred speech, one-sided weakness,
 
 **Failover rule:** when the LLM, the guard, or the store is unavailable, the agent defers to a human (fail closed). It never books on uncertainty.
 
-**Monitoring (from the trace):** per-turn latency p50/p95 by tool and by LLM call; escalation rate; deferral rate by reason (`non_booking`, `turn_budget`, `extraction_failed`, `book_failed`); booking completion rate; `slot_taken` rate; turns-to-booking distribution. Alerts in production: completion rate drop, extraction-failure spike, any `unknown_slot`.
+**Monitoring (from the trace):** per-turn latency p50/p95 by tool and by LLM call; escalation rate; deferral rate by reason (`non_booking`, `dept_unmatched`, `turn_budget`, `extraction_failed`, `book_failed`); booking completion rate; `slot_taken` rate; turns-to-booking distribution. Alerts in production: completion rate drop, extraction-failure spike, any `unknown_slot`.
 
 ## 5. Trade-off analysis
 
@@ -316,3 +317,4 @@ If time runs short, cut in this order: FAQ topics beyond `insurance`/`visit_leng
 6. Two sessions pick the same slot: the second gets `slot_taken` and a new offer; one row in the CSV.
 7. "chest pain" -> 911 line, call ends, no LLM call in the trace.
 8. "I need a refill" -> another-team script, call ends.
+9. "I feel off" -> Primary Care proposed -> "no" -> the 5 listed -> "none of those" -> "Connecting you with a human now", state DEFERRED, trace reason `dept_unmatched`.
