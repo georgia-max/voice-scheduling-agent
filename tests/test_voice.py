@@ -14,7 +14,7 @@ from scripted import Script, call
 from booking.guard import check
 from booking.wiring import build_call
 from voice.main import create_demo_app, create_main_app
-from voice.prerecorded import FIXED_SCRIPTS, SCRIPTS_DIR, Prerecorded, placeholder_free
+from voice.prerecorded import CALL_SCRIPTS, FIXED_SCRIPTS, MSG_STILL_THERE, SCRIPTS_DIR, Prerecorded, placeholder_free
 from voice.render_scripts import main as render_main
 from voice.render_scripts import render
 from voice.server import create_app
@@ -189,6 +189,32 @@ class TestTurn:
         assert response.status_code == 422
 
 
+class TestIdle:
+    def test_asks_if_the_caller_is_there_with_the_prerecorded_wav(self, tmp_path):
+        client, _, speak, events = make_client(tmp_path, files={"still_there": b"RIFF-still-there"})
+        session_id = start(client)["session_id"]
+
+        reply = client.post("/idle", json={"session_id": session_id}).json()
+
+        assert reply == {"session_id": session_id, "text": MSG_STILL_THERE, "audio": b64(b"RIFF-still-there"),
+                         "phase": "TALKING"}
+        assert speak.texts == []
+        assert events[-1] == {"session_id": session_id, "phase": "TALKING", "event": "idle_prompt"}
+
+    def test_is_not_a_turn(self, tmp_path):
+        client, factory, _, _ = make_client(tmp_path)
+        session_id = start(client)["session_id"]
+
+        client.post("/idle", json={"session_id": session_id})
+
+        assert factory.calls[session_id].heard == []
+
+    def test_unknown_session_is_404(self, tmp_path):
+        client, _, _, _ = make_client(tmp_path)
+
+        assert client.post("/idle", json={"session_id": "nope"}).status_code == 404
+
+
 class TestAudioUpload:
     def test_is_501_until_stt_is_chosen(self, tmp_path):
         client, factory, _, _ = make_client(tmp_path)
@@ -226,12 +252,12 @@ class TestFixedScripts:
 
     def test_cover_every_spoken_ending(self):
         assert set(FIXED_SCRIPTS) == {"greeting", "escalated", "defer_non_booking", "defer_callback",
-                                      "defer_dept", "goodbye", "closed", "didnt_catch"}
+                                      "defer_dept", "goodbye", "closed", "didnt_catch", "still_there"}
 
     def test_match_booking_call(self):
         call = pytest.importorskip("booking.call", reason="booking/call.py lands with Task 9")
 
-        assert placeholder_free(vars(call)) == FIXED_SCRIPTS
+        assert placeholder_free(vars(call)) == CALL_SCRIPTS
 
 
 class TestPrerecorded:
@@ -406,6 +432,12 @@ class TestDemoApp:
         page = TestClient(create_demo_app()).get("/").text
 
         assert 'id="mic"' in page and "webkitSpeechRecognition" in page
+
+    def test_page_confirms_speech_and_asks_after_10_s_of_silence(self):
+        page = TestClient(create_demo_app()).get("/").text
+
+        assert 'id="cancel"' in page and "continuous = true" in page
+        assert "IDLE_MS = 10000" in page and '"/idle"' in page
 
 
 @pytest.mark.live

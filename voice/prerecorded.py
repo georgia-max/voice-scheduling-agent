@@ -7,7 +7,7 @@ from voice.tools import TTSFailed
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
 
-# Verbatim copies of the Global Constraints scripts. booking/call.py (Task 9) owns them once merged;
+# Verbatim copies of the call scripts in booking/call.py, which owns them;
 # tests/test_voice.py::TestFixedScripts::test_match_booking_call fails if the two drift.
 MSG_GREETING = "Hi, this is the scheduling line. What can I help you with today?"
 MSG_ESCALATED = "This may be an emergency. Please hang up and call 911 now. Goodbye."
@@ -26,7 +26,12 @@ def placeholder_free(namespace: Mapping[str, object]) -> dict[str, str]:
             if name.startswith("MSG_") and isinstance(value, str) and "{" not in value}
 
 
-FIXED_SCRIPTS: dict[str, str] = placeholder_free(dict(globals()))
+CALL_SCRIPTS: dict[str, str] = placeholder_free(dict(globals()))
+
+# Voice-only: the page asks this after 10 s of silence (POST /idle). Not a call turn, never sent to the LLM.
+MSG_STILL_THERE = "Are you still there? Take your time; I'm here when you're ready."
+
+FIXED_SCRIPTS: dict[str, str] = {**CALL_SCRIPTS, "still_there": MSG_STILL_THERE}
 
 
 class Prerecorded:

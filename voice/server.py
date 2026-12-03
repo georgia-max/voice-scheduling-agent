@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from voice.prerecorded import Prerecorded
+from voice.prerecorded import MSG_STILL_THERE, Prerecorded
 from voice.tools import STTUnavailable, TTSFailed, VoiceTools
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -36,6 +36,10 @@ class TurnIn(BaseModel):
     session_id: str
     text: str | None = None
     audio: str | None = None  # base64 audio; 501 until an STT vendor is chosen
+
+
+class IdleIn(BaseModel):
+    session_id: str
 
 
 class Reply(BaseModel):
@@ -115,5 +119,15 @@ def create_app(voice: VoiceTools, call_factory: CallFactory, *, prerecorded: Pre
             answer = session.call.handle(text)
             phase = _phase(session.call)
         return reply(body.session_id, answer, phase)  # TTS runs after the turn is decided; it never changes phase
+
+    @app.post("/idle")
+    def idle(body: IdleIn) -> Reply:
+        """The page heard nothing for 10 s: ask if the caller is still there. Not a turn; the call is untouched."""
+        session = sessions.get(body.session_id)
+        if session is None:
+            raise HTTPException(404, "unknown session_id; POST /start first")
+        phase = _phase(session.call)
+        emit({"session_id": body.session_id, "phase": phase, "event": "idle_prompt"})
+        return reply(body.session_id, MSG_STILL_THERE, phase)
 
     return app

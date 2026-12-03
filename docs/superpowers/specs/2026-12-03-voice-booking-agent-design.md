@@ -325,7 +325,8 @@ Rules:
 - **TTS never changes the phase.** The controller has already decided the turn before `speak` runs. On error or timeout the patient gets text (§3.7).
 - **Latency:** TTS target ~1 s for a one-or-two-sentence reply, measured in the first live call; it is the last step of the < 6 s voice budget. Measured 2026-12-03 with flash-lite: 1.4 s (22 chars), 2.8 s (104 chars), 3.7 s (a 3-slot offer, 190 chars). The 3 s cut-off sent most replies as text only, so the TTS timeout is 10 s; an offer turn takes about 6 s end to end.
 - **Privacy:** the reply text, which can include the patient's name and slot, goes to Google through OpenRouter. Demo data only.
-- **STT (input):** the browser demo uses the browser's own speech recognition (Web Speech API; Chrome and Safari, and Chrome sends the audio to Google), and the page sends the transcript to `POST /turn` as text. A server-side `transcribe` (hosted STT) is still not chosen; `POST /turn` with `audio` returns 501 until it is.
+- **STT (input):** the browser demo uses the browser's own speech recognition (Web Speech API; Chrome and Safari, and Chrome sends the audio to Google), and the page sends the transcript to `POST /turn` as text. Push-to-talk, never an always-on mic: Speak starts listening and keeps listening through pauses; the caller presses Confirm to send what is shown, or Cancel. A server-side `transcribe` (hosted STT) is still not chosen; `POST /turn` with `audio` returns 501 until it is.
+- **Silence:** 10 s after the agent stops speaking with nothing typed or said, the page calls `POST /idle` and the agent says the pre-recorded "Are you still there? Take your time; I'm here when you're ready." Once per silence (re-armed by the caller's next turn); not a turn, no LLM call, traced as `idle_prompt`.
 
 ## 4. Scale and reliability
 

@@ -13,7 +13,8 @@
   form { display: flex; gap: .5rem; }
   input { flex: 1; min-width: 0; padding: .5rem; font: inherit; }
   button { padding: .5rem 1rem; font: inherit; }
-  #mic.on { background: #c62828; color: #fff; border-color: #c62828; }
+  button[hidden] { display: none; }
+  #mic.on { background: #2e7d32; color: #fff; border-color: #2e7d32; }
   #mic-note { min-height: 1.5em; font-size: .9rem; color: #555; }
 </style>
 </head>
@@ -25,25 +26,28 @@
   <input id="text" autocomplete="off" placeholder="Type, or press Speak and talk" disabled>
   <button id="send" disabled>Send</button>
   <button id="mic" type="button" disabled>Speak</button>
+  <button id="cancel" type="button" hidden>Cancel</button>
 </form>
 <p id="mic-note"></p>
 <audio id="player"></audio>
 <script>
-  // Voice input uses the browser's own speech recognition (Chrome, Safari) and sends the transcript as text.
+  // Push-to-talk: Speak starts listening and keeps listening through pauses; Confirm sends what is in the box;
+  // Cancel drops it. Voice input is the browser's own speech recognition (Chrome, Safari), sent as text.
   // A server-side STT is not chosen yet (spec §3.8): POST /turn with `audio` still returns 501.
+  // Silence: 10 s after the agent stops speaking with nothing typed or said, the page asks POST /idle once.
+  const IDLE_MS = 10000;
   const log = document.getElementById("log"), input = document.getElementById("text"),
         send = document.getElementById("send"), mic = document.getElementById("mic"),
-        micNote = document.getElementById("mic-note"), phaseEl = document.getElementById("phase"),
-        player = document.getElementById("player");
+        cancel = document.getElementById("cancel"), micNote = document.getElementById("mic-note"),
+        phaseEl = document.getElementById("phase"), player = document.getElementById("player");
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   const MIC_ERRORS = {
     "not-allowed": "Microphone blocked. Allow mic access for this site in the browser, then try again.",
     "service-not-allowed": "Speech recognition is turned off in this browser. Type instead.",
-    "no-speech": "Didn't hear anything. Press Speak and try again.",
     "audio-capture": "No microphone found.",
     "network": "Speech recognition needs an internet connection.",
   };
-  let sessionId = null, open = false, busy = false, listening = false;
+  let sessionId = null, open = false, busy = false, listening = false, idleTimer = null, idleAsked = false;
 
   function add(who, text, meta) {
     const li = document.createElement("li");
@@ -54,17 +58,38 @@
   }
 
   function setControls() {
-    input.disabled = send.disabled = !open || busy;
+    input.disabled = !open || busy;
+    input.readOnly = listening;
+    send.disabled = !open || busy;
+    send.hidden = listening;
     mic.disabled = !Recognition || !open || busy;
-    mic.textContent = listening ? "Stop" : "Speak";
+    mic.textContent = listening ? "Confirm" : "Speak";
     mic.classList.toggle("on", listening);
+    cancel.hidden = !listening;
   }
+
+  // ---- silence: "Are you still there?" once, until the caller's next turn ----
+  function stopIdle() { clearTimeout(idleTimer); idleTimer = null; }
+  function armIdle() {               // (re)start the 10 s clock; never while the agent is talking or a turn is in flight
+    stopIdle();
+    if (open && !busy && !idleAsked && player.paused) idleTimer = setTimeout(askIfThere, IDLE_MS);
+  }
+  async function askIfThere() {
+    idleAsked = true;
+    try { show(await post("/idle", { session_id: sessionId })); }
+    catch (err) { add("agent", String(err)); }
+  }
+  player.addEventListener("ended", armIdle);
 
   function show(reply) {
     add("agent", reply.text, reply.audio ? "" : "(no audio)");
     phaseEl.textContent = "Phase: " + reply.phase;
-    if (reply.audio) { player.src = "data:audio/wav;base64," + reply.audio; player.play().catch(() => {}); }
     open = reply.phase === "TALKING" || reply.phase === "CONFIRM_SLOT";
+    stopIdle();
+    if (reply.audio) {
+      player.src = "data:audio/wav;base64," + reply.audio;
+      player.play().catch(armIdle);  // autoplay blocked: start the clock now
+    }
     setControls();
   }
 
@@ -78,50 +103,79 @@
   async function sendText(text, meta) {
     text = text.trim();
     if (!text || busy || !open) return;
-    busy = true; input.value = ""; setControls();
+    busy = true; idleAsked = false; stopIdle(); input.value = ""; setControls();
     add("you", text, meta);
     try { show(await post("/turn", { session_id: sessionId, text })); }
     catch (err) { add("agent", String(err)); }
-    finally { busy = false; setControls(); if (open && !listening) input.focus(); }
+    finally { busy = false; setControls(); armIdle(); if (open && !listening) input.focus(); }
   }
 
-  document.getElementById("turn").addEventListener("submit", (e) => { e.preventDefault(); sendText(input.value); });
+  input.addEventListener("input", () => { if (!listening) armIdle(); });   // typing counts as talking
+
+  // ---- push-to-talk ----
+  let recognizer = null, heard = "", keepListening = false;
+
+  function startListening() {
+    player.pause();                       // so the agent's own voice is not transcribed
+    heard = ""; input.value = ""; keepListening = true;
+    try { recognizer.start(); } catch (err) { keepListening = false; micNote.textContent = String(err); return; }
+    listening = true; micNote.textContent = "Listening. Take your time, then press Confirm."; setControls();
+    armIdle();
+  }
+  function stopListening() {
+    keepListening = false; listening = false;
+    recognizer.abort();                   // drop anything not already in the box
+    if (micNote.textContent.startsWith("Listening")) micNote.textContent = "";
+    setControls();
+  }
+  function confirmSpeech() {
+    const text = input.value;             // send exactly what the caller sees
+    stopListening();
+    if (text.trim()) sendText(text, "(spoken)");
+    else { micNote.textContent = "Didn't catch anything. Press Speak and try again."; armIdle(); }
+  }
+
+  document.getElementById("turn").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (listening) confirmSpeech(); else sendText(input.value);
+  });
 
   if (!Recognition) {
     micNote.textContent = "Voice input needs Chrome or Safari. Type instead.";
   } else {
-    const recognizer = new Recognition();
+    recognizer = new Recognition();
     recognizer.lang = "en-US";
-    recognizer.interimResults = true;   // show words in the box as they are heard
-    recognizer.continuous = false;      // one utterance per press; it stops at a pause
-    let heard = "";
+    recognizer.interimResults = true;     // words appear in the box as they are heard
+    recognizer.continuous = true;         // keep listening through pauses until Confirm
 
-    recognizer.onstart = () => { listening = true; heard = ""; micNote.textContent = "Listening... speak, then pause."; setControls(); };
     recognizer.onresult = (e) => {
+      if (!keepListening || !player.paused) return;   // stopped, or it is the agent talking (the idle prompt)
       let interim = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        if (e.results[i].isFinal) heard += e.results[i][0].transcript;
-        else interim += e.results[i][0].transcript;
+        const t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) heard += (heard && !/^\s/.test(t) ? " " : "") + t;
+        else interim += t;
       }
-      input.value = heard + interim;
+      input.value = (heard + (interim && heard && !/^\s/.test(interim) ? " " : "") + interim).trim();
+      armIdle();                          // the caller is talking: restart the silence clock
     };
-    recognizer.onerror = (e) => { if (e.error !== "aborted") micNote.textContent = MIC_ERRORS[e.error] || "Mic error: " + e.error; };
+    recognizer.onerror = (e) => {
+      if (e.error === "no-speech" || e.error === "aborted") return;   // silence is the idle prompt's job
+      keepListening = false;
+      micNote.textContent = MIC_ERRORS[e.error] || "Mic error: " + e.error;
+    };
     recognizer.onend = () => {
-      listening = false;
-      setControls();
-      if (heard.trim()) { micNote.textContent = ""; sendText(heard, "(spoken)"); }
-      else if (micNote.textContent.startsWith("Listening")) micNote.textContent = "";
+      if (keepListening) {                // the browser stopped on its own: keep listening until Confirm
+        try { recognizer.start(); return; } catch (err) { keepListening = false; }
+      }
+      if (listening) { listening = false; setControls(); }
     };
 
-    mic.addEventListener("click", () => {
-      if (listening) { recognizer.stop(); return; }
-      player.pause();                     // so the agent's own voice is not transcribed
-      input.value = "";
-      try { recognizer.start(); } catch (err) { micNote.textContent = String(err); }
-    });
+    mic.addEventListener("click", () => { if (listening) confirmSpeech(); else startListening(); });
+    cancel.addEventListener("click", () => { stopListening(); input.value = ""; armIdle(); });
   }
 
-  post("/start").then((reply) => { sessionId = reply.session_id; show(reply); })
+  post("/start").then((reply) => { sessionId = reply.session_id; show(reply); armIdle(); })
                 .catch((err) => { phaseEl.textContent = String(err); });
 </script>
 </body>
