@@ -402,6 +402,11 @@ class TestDemoApp:
 
         assert response.status_code == 200 and "<audio" in response.text
 
+    def test_page_has_a_speak_button_using_browser_speech_recognition(self):
+        page = TestClient(create_demo_app()).get("/").text
+
+        assert 'id="mic"' in page and "webkitSpeechRecognition" in page
+
 
 @pytest.mark.live
 @needs_key

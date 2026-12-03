@@ -325,7 +325,7 @@ Rules:
 - **TTS never changes the phase.** The controller has already decided the turn before `speak` runs. On error or timeout the patient gets text (§3.7).
 - **Latency:** TTS target ~1 s for a one-or-two-sentence reply, measured in the first live call; it is the last step of the < 6 s voice budget. Measured 2026-12-03 with flash-lite: 1.4 s (22 chars), 2.8 s (104 chars), 3.7 s (a 3-slot offer, 190 chars). The 3 s cut-off sent most replies as text only, so the TTS timeout is 10 s; an offer turn takes about 6 s end to end.
 - **Privacy:** the reply text, which can include the patient's name and slot, goes to Google through OpenRouter. Demo data only.
-- **STT is not chosen yet.** This section covers output only; `transcribe` stays "hosted STT".
+- **STT (input):** the browser demo uses the browser's own speech recognition (Web Speech API; Chrome and Safari, and Chrome sends the audio to Google), and the page sends the transcript to `POST /turn` as text. A server-side `transcribe` (hosted STT) is still not chosen; `POST /turn` with `audio` returns 501 until it is.
 
 ## 4. Scale and reliability
 
